@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -95,7 +95,7 @@ pub fn scan_all_usage_sidecars() -> Result<GlobalUsage> {
 }
 
 fn aggregate_model_usage(conn: &Connection, agg: &mut GlobalUsage) -> Result<()> {
-    let mut requests: HashMap<(String, String), BillingUsage> = HashMap::new();
+    let mut requests: HashMap<(String, String, Option<usize>), BillingUsage> = HashMap::new();
     let mut stmt = conn.prepare(
         "SELECT by_model_json FROM session_usage WHERE parse_error IS NULL AND by_model_json IS NOT NULL",
     )?;
@@ -117,7 +117,7 @@ fn aggregate_model_usage(conn: &Connection, agg: &mut GlobalUsage) -> Result<()>
             for request in entry.billing {
                 if let Some(id) = &request.message_id {
                     requests
-                        .entry((model.clone(), id.clone()))
+                        .entry((model.clone(), id.clone(), request.iteration_index))
                         .and_modify(|previous| previous.merge(&request))
                         .or_insert(request);
                 } else {
@@ -128,7 +128,15 @@ fn aggregate_model_usage(conn: &Connection, agg: &mut GlobalUsage) -> Result<()>
     }
     // Forked sessions copy existing API message IDs; copied history is not a
     // second billable request. Legacy totals have no IDs and remain estimates.
-    for ((model, _), request) in requests {
+    let iterated: HashSet<_> = requests
+        .keys()
+        .filter(|key| key.2.is_some())
+        .map(|key| key.1.clone())
+        .collect();
+    for ((model, id, iteration), request) in requests {
+        if iteration.is_none() && iterated.contains(&id) {
+            continue;
+        }
         agg.by_model.get_mut(&model).unwrap().billing.push(request);
     }
     for model in agg.by_model.values_mut() {
@@ -563,6 +571,125 @@ mod billing_tests {
         assert_eq!(model.output_tokens, 80);
         assert_eq!(global.total_output_tokens, 80);
         assert_eq!(global.total_cache_write, 100);
+    }
+
+    fn fallback_request() -> Value {
+        json!({"type":"assistant","message":{"id":"fallback-response","model":"claude-opus-5","usage":{
+            "input_tokens":2,"output_tokens":1827,"cache_read_input_tokens":226478,"cache_creation_input_tokens":0,
+            "cache_creation":{"ephemeral_1h_input_tokens":2771,"ephemeral_5m_input_tokens":0},"speed":"standard","inference_geo":"global",
+            "iterations":[
+                {"type":"message","model":"claude-opus-5-5","input_tokens":2,"output_tokens":118,"cache_read_input_tokens":258750,"cache_creation_input_tokens":2771,
+                 "cache_creation":{"ephemeral_1h_input_tokens":2771,"ephemeral_5m_input_tokens":0}},
+                {"type":"fallback_message","model":"claude-opus-5","input_tokens":2,"output_tokens":1827,"cache_read_input_tokens":226478,"cache_creation_input_tokens":0,
+                 "cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0}}
+            ]
+        }}})
+    }
+
+    #[test]
+    fn fallback_iterations_use_their_own_model_and_cache_scope() {
+        let f = Fixture::new();
+        f.sidecar(json!({}));
+        f.append("s.jsonl", fallback_request());
+        f.append("s.jsonl", fallback_request());
+        let usage = f.scan(&mut store::test_connection().unwrap());
+        let first = &usage["claude-opus-5-5"].billing[0];
+        let served = &usage["claude-opus-5"].billing[0];
+        assert_eq!(
+            (
+                first.output_tokens,
+                first.cache_creation_input_tokens,
+                first.cache_creation_1h_input_tokens
+            ),
+            (118, 2771, Some(2771))
+        );
+        assert_eq!(
+            (
+                served.output_tokens,
+                served.cache_creation_input_tokens,
+                served.cache_creation_1h_input_tokens
+            ),
+            (1827, 0, Some(0))
+        );
+        assert_eq!(first.speed, None);
+        assert_eq!(served.speed.as_deref(), Some("standard"));
+        assert_eq!(first.iteration_index, Some(0));
+        assert_eq!(served.iteration_index, Some(1));
+    }
+
+    #[test]
+    fn same_model_iterations_are_distinct_and_replace_streamed_and_forked_summaries() {
+        let f = Fixture::new();
+        f.sidecar(json!({}));
+        let mut summary = request("same-model", "fast", 100);
+        f.append("s.jsonl", summary.clone());
+        let first = summary["message"]["usage"].clone();
+        summary["message"]["usage"]["output_tokens"] = json!(200);
+        let second = summary["message"]["usage"].clone();
+        summary["message"]["usage"]["iterations"] = json!([first, second]);
+        f.append("s.jsonl", summary.clone());
+        f.append("s/subagents/agent-a.jsonl", summary.clone());
+        summary["message"]["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("iterations");
+        std::fs::write(f.project.join("fork.claudinal.json"), "{}").unwrap();
+        f.append("fork.jsonl", summary);
+        let mut conn = store::test_connection().unwrap();
+        f.scan(&mut conn);
+        let mut global = GlobalUsage::default();
+        aggregate_model_usage(&conn, &mut global).unwrap();
+        let model = &global.by_model["claude-fable-5-2"];
+        assert_eq!(model.billing.len(), 2);
+        assert_eq!(model.output_tokens, 300);
+        assert_eq!(global.total_cache_write, 100);
+        assert!(model
+            .billing
+            .iter()
+            .all(|r| r.speed.as_deref() == Some("fast")));
+    }
+
+    #[test]
+    fn invalid_iteration_cache_is_not_clamped_or_silently_ignored() {
+        let f = Fixture::new();
+        let mut request = fallback_request();
+        request["message"]["usage"]["iterations"][0]["cache_creation_input_tokens"] = json!(0);
+        f.append("s.jsonl", request);
+        let source = UsageSources::discover(&f.project.join("s.claudinal.json"), "s").unwrap();
+        assert!(source
+            .read()
+            .unwrap_err()
+            .to_string()
+            .contains("1 小时缓存用量超过缓存总量"));
+    }
+
+    #[test]
+    fn empty_or_null_iterations_keep_the_normal_response_usage() {
+        let f = Fixture::new();
+        f.sidecar(json!({}));
+        for (index, iterations) in [json!([]), Value::Null].into_iter().enumerate() {
+            let mut value = request(&format!("plain-{index}"), "standard", 10);
+            value["message"]["usage"]["iterations"] = iterations;
+            f.append("s.jsonl", value);
+        }
+        let usage = f.scan(&mut store::test_connection().unwrap());
+        let model = &usage["claude-fable-5-2"];
+        assert_eq!(model.billing.len(), 2);
+        assert_eq!(model.output_tokens, 20);
+        assert!(model.billing.iter().all(|r| r.iteration_index.is_none()));
+    }
+
+    #[test]
+    fn prior_billing_cache_reindexes_unchanged_transcripts_for_iterations() {
+        let f = Fixture::new();
+        f.sidecar(json!({}));
+        f.append("s.jsonl", fallback_request());
+        let mut conn = store::test_connection().unwrap();
+        f.scan(&mut conn);
+        conn.execute("UPDATE session_usage SET transcript_signature=replace(transcript_signature,'billing-requests-v3','billing-requests-v2'),by_model_json='{}'", []).unwrap();
+        let usage = f.scan(&mut conn);
+        assert_eq!(usage["claude-opus-5-5"].cache_creation_input_tokens, 2771);
+        assert_eq!(usage["claude-opus-5"].cache_creation_input_tokens, 0);
     }
 
     #[test]

@@ -1278,6 +1278,7 @@ export async function detectEffortLevels(): Promise<string[]> {
 
 export interface BillingUsage {
   message_id?: string
+  iteration_index?: number
   input_tokens: number
   output_tokens: number
   cache_read_input_tokens: number

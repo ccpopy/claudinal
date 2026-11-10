@@ -388,6 +388,8 @@ export function MessageStream({
   const trackingGenerationRef = useRef(0)
   const updateTimelineStateRef = useRef<() => void>(() => {})
   const pinnedToBottomRef = useRef(true)
+  const navigationAnchorRef = useRef<HTMLElement | null>(null)
+  const releaseNavigationAnchor = useCallback(() => { navigationAnchorRef.current = null }, [])
   const activeTimelineIdRef = useRef<string | null>(null)
   const visibleTimelineIdsKeyRef = useRef("")
   const [pinnedToBottom, setPinnedToBottom] = useState(true)
@@ -465,6 +467,7 @@ export function MessageStream({
         callback = (node) => {
           const previous = timelineTargetRefs.current.get(id)
           if (previous === node) return
+          if (previous === navigationAnchorRef.current) releaseNavigationAnchor()
           if (previous) observerRef.current?.unobserve(previous)
           if (node) {
             timelineTargetRefs.current.set(id, node)
@@ -476,7 +479,7 @@ export function MessageStream({
       }
       return callback
     },
-    []
+    [releaseNavigationAnchor]
   )
 
   const updateTimelineState = useCallback(() => {
@@ -497,8 +500,17 @@ export function MessageStream({
         return [{ id: item.id, top: rect.top - viewportRect.top + top, height: rect.height }]
       })
       geometryDirtyRef.current = false
+      const navigationTarget = navigationAnchorRef.current
+      if (navigationTarget && !navigationTarget.isConnected) releaseNavigationAnchor()
       if (autoScroll && pinnedToBottomRef.current) viewport.scrollTop = viewport.scrollHeight
-      else {
+      else if (navigationAnchorRef.current) {
+        // Images and revealed content can change height after the initial jump.
+        // Keep its requested target, rather than restoring the old reading anchor.
+        viewport.scrollTop = Math.max(
+          navigationAnchorRef.current.getBoundingClientRect().top - viewportRect.top + top - 24,
+          0
+        )
+      } else {
         const restored = restoreTimelineAnchor(geometryRef.current, anchor)
         if (restored !== null) viewport.scrollTop = restored
       }
@@ -513,7 +525,7 @@ export function MessageStream({
     if (next === activeTimelineIdRef.current) return
     activeTimelineIdRef.current = next
     setActiveTimelineId(next)
-  }, [timelineItems, autoScroll])
+  }, [timelineItems, autoScroll, releaseNavigationAnchor])
 
   useLayoutEffect(() => {
     updateTimelineStateRef.current = updateTimelineState
@@ -537,12 +549,19 @@ export function MessageStream({
       const distance =
         viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
       if (autoScroll) {
-        pinnedToBottomRef.current = distance < 32
+        pinnedToBottomRef.current = navigationAnchorRef.current === null && distance < 32
         setPinnedToBottom(pinnedToBottomRef.current)
       }
       scheduleTimelineUpdate()
     }
     viewport.addEventListener("scroll", onScroll, { passive: true })
+    viewport.addEventListener("wheel", releaseNavigationAnchor, { passive: true })
+    viewport.addEventListener("touchstart", releaseNavigationAnchor, { passive: true })
+    el.addEventListener("pointerdown", releaseNavigationAnchor)
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) releaseNavigationAnchor()
+    }
+    el.addEventListener("keydown", onKeyDown)
     const content = el.querySelector<HTMLElement>("[data-message-stream-content]")
     const invalidate = () => {
       geometryDirtyRef.current = true
@@ -557,6 +576,10 @@ export function MessageStream({
     scheduleTimelineUpdate()
     return () => {
       viewport.removeEventListener("scroll", onScroll)
+      viewport.removeEventListener("wheel", releaseNavigationAnchor)
+      viewport.removeEventListener("touchstart", releaseNavigationAnchor)
+      el.removeEventListener("pointerdown", releaseNavigationAnchor)
+      el.removeEventListener("keydown", onKeyDown)
       window.removeEventListener("resize", invalidate)
       observer?.disconnect()
       observerRef.current = null
@@ -564,9 +587,10 @@ export function MessageStream({
       if (trackingFrameRef.current !== null) cancelAnimationFrame(trackingFrameRef.current)
       trackingFrameRef.current = null
     }
-  }, [autoScroll, scheduleTimelineUpdate, entries.length === 0])
+  }, [autoScroll, scheduleTimelineUpdate, entries.length === 0, releaseNavigationAnchor])
 
   const scrollToBottom = () => {
+    releaseNavigationAnchor()
     const el = ref.current
     const viewport = el?.querySelector(
       "[data-slot='scroll-area-viewport']"
@@ -589,6 +613,7 @@ export function MessageStream({
       "[data-slot='scroll-area-viewport']"
     ) as HTMLElement | null
     if (!viewport || !target) return
+    navigationAnchorRef.current = target
     pinnedToBottomRef.current = false
     setPinnedToBottom(false)
     viewport.scrollTo({

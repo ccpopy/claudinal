@@ -1,5 +1,5 @@
 //! Per-request billing metadata from persisted main and agent transcripts.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,8 @@ use crate::error::{Error, Result};
 pub struct BillingUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iteration_index: Option<usize>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(default)]
@@ -71,7 +73,7 @@ impl UsageSources {
             Err(error) => return Err(error.into()),
         }
         files.sort();
-        let mut signature = String::from("billing-requests-v2");
+        let mut signature = String::from("billing-requests-v3");
         for path in &files {
             let meta = path.metadata()?;
             signature.push_str(&format!(
@@ -85,7 +87,7 @@ impl UsageSources {
     }
 
     pub fn read(&self) -> Result<HashMap<String, Vec<BillingUsage>>> {
-        let mut requests: HashMap<(String, String), BillingUsage> = HashMap::new();
+        let mut requests: HashMap<(String, String, Option<usize>), BillingUsage> = HashMap::new();
         for path in &self.files {
             let mut reader = BufReader::new(std::fs::File::open(path)?);
             let mut line = Vec::new();
@@ -126,38 +128,80 @@ impl UsageSources {
                         path.display()
                     ))
                 })?;
-                let mut billing: BillingUsage =
-                    serde_json::from_value(usage.clone()).map_err(|error| {
-                        Error::Other(format!(
-                            "计费用量格式错误 {}:{line_number}: {error}",
+                let iterations = usage
+                    .get("iterations")
+                    .and_then(Value::as_array)
+                    .filter(|items| !items.is_empty());
+                let attempts = iterations
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(usage));
+                for (index, attempt) in attempts.iter().enumerate() {
+                    let attempt_model = attempt
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or(model);
+                    let mut billing: BillingUsage = serde_json::from_value(attempt.clone())
+                        .map_err(|error| {
+                            Error::Other(format!(
+                                "计费用量格式错误 {}:{line_number}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    billing.message_id = Some(id.to_owned());
+                    billing.iteration_index = iterations.map(|_| index);
+                    // Speed belongs to the model that served the response. A
+                    // different model's attempt without its own speed stays estimated.
+                    if billing.speed.is_none() && attempt_model == model {
+                        billing.speed = usage
+                            .get("speed")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    billing.inference_geo = billing.inference_geo.or_else(|| {
+                        usage
+                            .get("inference_geo")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                    billing.cache_creation_1h_input_tokens = attempt
+                        .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                        .and_then(Value::as_u64);
+                    if billing
+                        .cache_creation_1h_input_tokens
+                        .is_some_and(|n| n > billing.cache_creation_input_tokens)
+                    {
+                        return Err(Error::Other(format!(
+                            "1 小时缓存用量超过缓存总量 {}:{line_number}",
                             path.display()
+                        )));
+                    }
+                    // Split blocks and forwarded agent copies repeat cumulative
+                    // counters. File traversal order must not discard a fuller copy.
+                    requests
+                        .entry((
+                            attempt_model.to_owned(),
+                            id.to_owned(),
+                            billing.iteration_index,
                         ))
-                    })?;
-                billing.message_id = Some(id.to_owned());
-                billing.cache_creation_1h_input_tokens = usage
-                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
-                    .and_then(Value::as_u64);
-                if billing
-                    .cache_creation_1h_input_tokens
-                    .is_some_and(|n| n > billing.cache_creation_input_tokens)
-                {
-                    return Err(Error::Other(format!(
-                        "1 小时缓存用量超过缓存总量 {}:{line_number}",
-                        path.display()
-                    )));
+                        .and_modify(|previous| {
+                            previous.merge(&billing);
+                        })
+                        .or_insert(billing);
                 }
-                // Split blocks and forwarded agent copies repeat cumulative
-                // counters. File traversal order must not discard a fuller copy.
-                requests
-                    .entry((model.to_owned(), id.to_owned()))
-                    .and_modify(|previous| {
-                        previous.merge(&billing);
-                    })
-                    .or_insert(billing);
             }
         }
         let mut by_model: HashMap<String, Vec<BillingUsage>> = HashMap::new();
-        for ((model, _), usage) in requests {
+        let iterated: HashSet<_> = requests
+            .keys()
+            .filter(|key| key.2.is_some())
+            .map(|key| key.1.clone())
+            .collect();
+        for ((model, id, iteration), usage) in requests {
+            // Prefer the detailed attempt list over an earlier streamed or
+            // copied summary of that same API response.
+            if iteration.is_none() && iterated.contains(&id) {
+                continue;
+            }
             by_model.entry(model).or_default().push(usage);
         }
         Ok(by_model)

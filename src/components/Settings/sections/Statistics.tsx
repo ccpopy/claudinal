@@ -316,7 +316,7 @@ export function Statistics() {
                             <td className="px-3 py-1.5 font-mono break-all">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span>{model}</span>
-                                {entry?.estimated && <Badge variant="outline" className="font-sans text-[12px]" title="部分记录缺少速度或缓存时长，按普通速度、短期缓存估算">旧记录估算</Badge>}
+                                {entry?.estimated && <Badge variant="outline" className="font-sans text-[12px]" title="部分记录缺少速度或缓存时长，按普通速度、短期缓存估算">部分估算</Badge>}
                                 {entry?.match && (
                                   <Tooltip>
                                     <TooltipTrigger asChild>
