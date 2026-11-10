@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label"
 import { openExternal } from "@/lib/ipc"
 import {
   loadPricing,
-  PRICING_CHECKED_AT,
+  PRICING_SOURCES,
   makePricingId,
   resetPricingToDefault,
   savePricing,
@@ -56,20 +56,13 @@ const PRICE_FIELDS: Array<{
   }
 ]
 
-const SOURCE_LINKS: Array<{ name: string; url: string }> = [
-  {
-    name: "Anthropic",
-    url: "https://platform.claude.com/docs/en/about-claude/pricing"
-  },
-  {
-    name: "OpenAI",
-    url: "https://developers.openai.com/api/docs/pricing"
-  },
-  {
-    name: "DeepSeek",
-    url: "https://api-docs.deepseek.com/quick_start/pricing"
-  }
-]
+const REQUEST_PRICE_FIELDS = [
+  { key: "fastMultiplier", label: "Fast 倍率", step: 0.1 },
+  { key: "cacheWrite1h", label: "1 小时缓存价格", step: 0.001 },
+  { key: "longContextThreshold", label: "长提示词门槛（tokens）", step: 1 },
+  { key: "longContextMultiplier", label: "超出门槛后的倍率", step: 0.1 },
+  { key: "usMultiplier", label: "US 区域倍率", step: 0.1 },
+] as const
 
 export function PricingEditor() {
   const [config, setConfig] = useState<PricingConfig>(() => loadPricing())
@@ -246,10 +239,10 @@ export function PricingEditor() {
         <section className="rounded-lg border bg-muted/30 p-4 text-xs text-muted-foreground space-y-2">
           <div className="font-medium text-foreground">价格来源</div>
           <div>
-            预设价格于 {PRICING_CHECKED_AT} 从下列官方源校对，单位为 USD / 1M tokens：
+            预设价格从下列官方源校对（括号内为校对日期），单位为 USD / 1M tokens：
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {SOURCE_LINKS.map((src) => (
+            {PRICING_SOURCES.map((src) => (
               <button
                 key={src.name}
                 type="button"
@@ -259,18 +252,18 @@ export function PricingEditor() {
                 className="inline-flex items-center gap-1 underline-offset-2 hover:text-foreground hover:underline"
               >
                 <ExternalLink className="size-3" />
-                {src.name}
+                {src.name}（{src.checkedAt}）
               </button>
             ))}
           </div>
           <div>
-            Anthropic 使用标准全球价格，缓存创建按 5 分钟计费；Claude 4.6 及更新模型的 [1m] 标记不会额外加价。OpenAI 使用 Standard 短上下文价格，GPT-5.6 / GPT-6 已包含官方缓存创建价格。
+            按请求记录区分 Fast、1 小时缓存、长提示词和 US 区域，各项倍率叠加。缺少速度或缓存时长的旧记录按普通速度、短期缓存估算；不还原历史价格。
           </div>
           <div>
             DeepSeek 使用高峰价格，非高峰价格为其一半；若用量均来自非高峰时段，可将倍率设为 0.5。无单独缓存创建价格的模型预设为 0；代理另收费时可手动调整。
           </div>
           <div>
-            统计按当前规则估算历史用量，无法从汇总数据区分长上下文、快速模式、区域加价或 1 小时缓存，也不会还原历史价格。GPT-5.6 Sol 当前为官方优惠价，至少持续至 2026-11-21；实际费用以供应商账单为准。
+            OpenAI 使用 Standard 短上下文价格：当前页已核对 GPT-6 Astra、GPT-6.1 Sol/Terra 和 GPT-6 Luna；其余历史模型保留 2026-09-26 的价格快照。
           </div>
         </section>
       </div>
@@ -432,55 +425,67 @@ function RuleRow({
   onDelete: () => void
 }) {
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_repeat(5,minmax(0,84px))_72px] items-center gap-2">
-      <Input
-        value={rule.pattern}
-        onChange={(e) => onUpdate({ pattern: e.target.value })}
-        placeholder="*claude-opus-4-7*"
-        className="font-mono text-xs"
-      />
-      {PRICE_FIELDS.map((f) => (
-        <NumberInput
-          key={f.key}
-          value={rule[f.key]}
-          step={f.step}
-          onChange={(v) => onUpdate({ [f.key]: v } as Partial<PricingRule>)}
+    <div className="space-y-1">
+      <div className="grid grid-cols-[minmax(0,1fr)_repeat(5,minmax(0,84px))_72px] items-center gap-2">
+        <Input
+          value={rule.pattern}
+          onChange={(e) => onUpdate({ pattern: e.target.value })}
+          placeholder="*claude-opus-4-7*"
+          className="font-mono text-xs"
         />
-      ))}
-      <div className="flex items-center justify-end gap-0.5">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-7 text-muted-foreground"
-          disabled={!canMoveUp}
-          onClick={onMoveUp}
-          aria-label="上移"
-        >
-          <ArrowUp className="size-3.5" />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-7 text-muted-foreground"
-          disabled={!canMoveDown}
-          onClick={onMoveDown}
-          aria-label="下移"
-        >
-          <ArrowDown className="size-3.5" />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-7 text-muted-foreground hover:text-destructive"
-          onClick={onDelete}
-          aria-label="删除规则"
-        >
-          <Trash2 className="size-3.5" />
-        </Button>
+        {PRICE_FIELDS.map((f) => (
+          <NumberInput
+            key={f.key}
+            value={rule[f.key]}
+            step={f.step}
+            onChange={(v) => onUpdate({ [f.key]: v } as Partial<PricingRule>)}
+          />
+        ))}
+        <div className="flex items-center justify-end gap-0.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-7 text-muted-foreground"
+            disabled={!canMoveUp}
+            onClick={onMoveUp}
+            aria-label="上移"
+          >
+            <ArrowUp className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-7 text-muted-foreground"
+            disabled={!canMoveDown}
+            onClick={onMoveDown}
+            aria-label="下移"
+          >
+            <ArrowDown className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-7 text-muted-foreground hover:text-destructive"
+            onClick={onDelete}
+            aria-label="删除规则"
+          >
+            <Trash2 className="size-3.5" />
+          </Button>
+        </div>
       </div>
+      <details className="text-xs text-muted-foreground">
+        <summary className="w-fit cursor-pointer py-1">分档计费</summary>
+        <div className="grid grid-cols-2 gap-3 rounded-md border p-3 sm:grid-cols-3">
+          {REQUEST_PRICE_FIELDS.map(field => <label key={field.key} className="space-y-1">
+            <span>{field.label}</span>
+            <NumberInput value={rule[field.key]} step={field.step} optional
+              onChange={value => onUpdate({ [field.key]: value })} />
+          </label>)}
+        </div>
+      </details>
     </div>
   )
 }
@@ -488,19 +493,23 @@ function RuleRow({
 function NumberInput({
   value,
   step = 0.001,
+  optional = false,
   onChange
 }: {
-  value: number
+  value: number | undefined
   step?: number
-  onChange: (v: number) => void
+  optional?: boolean
+  onChange: (v: number | undefined) => void
 }) {
   return (
     <Input
       type="number"
       min={0}
       step={step}
-      value={Number.isFinite(value) ? value : 0}
+      value={value ?? (optional ? "" : 0)}
+      placeholder={optional ? "未配置" : undefined}
       onChange={(e) => {
+        if (optional && e.target.value === "") { onChange(undefined); return }
         const next = Number(e.target.value)
         onChange(Number.isFinite(next) && next >= 0 ? next : 0)
       }}

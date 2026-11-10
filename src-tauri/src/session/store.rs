@@ -236,6 +236,8 @@ fn create_or_migrate_schema(conn: &mut Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
 
+    ensure_column(conn, "session_usage", "transcript_signature", "TEXT")?;
+
     if from_version < 6 {
         // FTS virtual tables cannot gain locator columns through ALTER TABLE.
         // Rebuild this derived cache once, including unchanged transcripts.
@@ -309,6 +311,23 @@ pub(super) fn test_connection() -> Result<Connection> {
 #[cfg(test)]
 pub(super) fn test_migrate_schema(conn: &mut Connection) -> Result<()> {
     create_or_migrate_schema(conn)
+}
+
+#[test]
+fn v7_usage_cache_adds_transcript_signature_without_erasing_usage() -> Result<()> {
+    let mut conn = test_connection()?;
+    conn.execute_batch("ALTER TABLE session_usage DROP COLUMN transcript_signature;
+        INSERT INTO session_usage (session_id,sidecar_path,sidecar_mtime_millis,sidecar_size,cost_usd)
+        VALUES ('legacy','legacy',1,2,3.0);")?;
+    test_migrate_schema(&mut conn)?;
+    let (cost, signature): (f64, Option<String>) = conn.query_row(
+        "SELECT cost_usd,transcript_signature FROM session_usage WHERE session_id='legacy'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(cost, 3.0);
+    assert_eq!(signature, None);
+    Ok(())
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {

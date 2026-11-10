@@ -27,6 +27,9 @@ const messages: Record<ClaudeResetOutcome["code"], string> = {
   unknown_expired: "上次重置结果仍未确认，已停止继续提交。请前往 Claude 官方页面核对。",
 }
 
+const giveBack = (grant: LimitResetGrant) =>
+  `同时从每周额度中扣除本周的${grant.scopedModel ? ` ${grant.scopedModel} ` : "模型专属"}用量`
+
 export function LimitResetSection({ data, error, loading, now, account, onRefresh, onBusyChange }: {
   data: OauthUsage | null
   error: string | null
@@ -104,7 +107,8 @@ export function LimitResetSection({ data, error, loading, now, account, onRefres
       </p> : resets.remaining === 0 ? <p className="text-xs text-muted-foreground">当前没有剩余的额度重置次数。</p> : <div className="space-y-3">
         {resets.grants.filter(grant => grant.remaining > 0).map(grant => <div key={grant.id} className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-3 text-xs">
           <div className="min-w-0 space-y-1">
-            <div className="font-medium">{grant.limits.join("、") || "指定额度"}</div>
+            <div className="font-medium" title={grant.label ?? undefined}>{grant.limits.join("、") || "指定额度"}</div>
+            {grant.givesBackWeekly && <p className="text-muted-foreground">{giveBack(grant)}</p>}
             <p className="text-muted-foreground">{grant.endsAt ? `请在 ${resetTime(grant.endsAt)} 前使用` : "未提供到期时间"}</p>
             <p className="text-muted-foreground">{grant.usable ? "当前可用" : "当前不满足使用条件"}</p>
           </div>
@@ -127,6 +131,7 @@ export function LimitResetSection({ data, error, loading, now, account, onRefres
           <AlertDialogTitle>{uncertain ? "确认重置结果" : "使用 1 次额度重置？"}</AlertDialogTitle>
           <AlertDialogDescription asChild><div className="space-y-3">
             <p>将为 <span className="break-all font-medium text-foreground">{selected?.account.email}</span> 恢复{selected?.grant.limits.join("、") || "指定额度"}，并消耗 1 次重置。</p>
+            {selected?.grant.givesBackWeekly && <p>{giveBack(selected.grant)}。</p>}
             <p>原定每周重置时间不变。此操作不可撤销，已消耗的次数无法恢复。</p>
             {selected?.grant.endsAt && <p>本次重置有效期至 {resetTime(selected.grant.endsAt)}。</p>}
           </div></AlertDialogDescription>

@@ -30,7 +30,7 @@ import {
 import {
   findRule,
   loadPricing,
-  recomputeCost,
+  recomputeModelCost,
   type PricingConfig,
   type RuleMatch
 } from "@/lib/pricing"
@@ -61,8 +61,7 @@ function fmtDate(d: Date): string {
   return `${y}-${m}-${day}`
 }
 
-interface ModelCost {
-  cost: number | null
+type ModelCost = ReturnType<typeof recomputeModelCost> & {
   match: RuleMatch | null
 }
 
@@ -126,28 +125,21 @@ export function Statistics() {
     const map = new Map<string, ModelCost>()
     for (const [model, m] of sortedModels) {
       const match = findRule(model, pricing)
-      const cost = recomputeCost(
-        {
-          input: m.input_tokens,
-          output: m.output_tokens,
-          cacheRead: m.cache_read_input_tokens,
-          cacheCreate: m.cache_creation_input_tokens
-        },
-        match?.rule ?? null
-      )
-      map.set(model, { cost, match: match ?? null })
+      map.set(model, { ...recomputeModelCost(m, match?.rule ?? null), match: match ?? null })
     }
     return map
   }, [sortedModels, pricing])
 
-  const { totalCost, unmatchedModels } = useMemo(() => {
+  const { totalCost, unmatchedModels, fastCost, fastRequests } = useMemo(() => {
     let sum = 0
     let unmatched = 0
-    for (const [, { cost }] of modelCosts) {
+    let fastCost = 0, fastRequests = 0
+    for (const [, entry] of modelCosts) {
+      const { cost } = entry
       if (cost == null) unmatched += 1
-      else sum += cost
+      else { sum += cost; fastCost += entry.fastCost; fastRequests += entry.fastRequests }
     }
-    return { totalCost: sum, unmatchedModels: unmatched }
+    return { totalCost: sum, unmatchedModels: unmatched, fastCost, fastRequests }
   }, [modelCosts])
 
   return (
@@ -160,7 +152,7 @@ export function Statistics() {
             "为不同厂商和模型配置价格参数，统计页将按规则重算成本。规则按组内顺序匹配，命中即停。"
           ) : (
             <>
-              统计桌面端 GUI 中运行的会话。终端直接使用 CLI 的会话不计入。成本按当前「定价设置」估算，未定价模型不计入；实际费用以供应商账单为准。活跃度按本地时区统计最近 {HEATMAP_DAYS} 天。
+              统计有桌面端记录的会话，独立 CLI 会话不计入。成本按当前「定价设置」估算，未定价模型不计入；实际费用以供应商账单为准。活跃度按本地时区统计最近 {HEATMAP_DAYS} 天。
             </>
           )
         }
@@ -224,7 +216,7 @@ export function Statistics() {
                   variant="outline"
                   className="font-sans text-[12px] tracking-normal"
                 >
-                  GUI sidecar
+                  GUI 会话
                 </Badge>
               </div>
               {usage && usage.last_updated > 0 && (
@@ -236,20 +228,15 @@ export function Statistics() {
             <div className="grid grid-cols-3 gap-3 text-sm">
               <Stat
                 label="会话数"
-                value={fmt(usage?.session_count ?? 0)}
-                hint={
-                  usage && usage.with_sidecar_count !== usage.session_count
-                    ? `其中 ${usage.with_sidecar_count} 条有 GUI 端 result`
-                    : undefined
-                }
+                value={fmt(usage?.with_sidecar_count ?? 0)}
               />
               <Stat
                 label={unmatchedModels > 0 ? "估算成本（已定价部分）" : "估算成本"}
                 value={unmatchedModels > 0 && unmatchedModels === modelCosts.size ? "—" : `$${totalCost.toFixed(4)}`}
                 hint={
                   unmatchedModels > 0
-                    ? `${unmatchedModels} 个未定价模型未计入`
-                    : "按当前定价设置重算"
+                    ? `${unmatchedModels} 个模型计费未配置完整，未计入`
+                    : fastRequests ? `其中 Fast $${fastCost.toFixed(4)}` : "按当前定价设置重算"
                 }
               />
               <Stat
@@ -329,6 +316,7 @@ export function Statistics() {
                             <td className="px-3 py-1.5 font-mono break-all">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span>{model}</span>
+                                {entry?.estimated && <Badge variant="outline" className="font-sans text-[12px]" title="部分记录缺少速度或缓存时长，按普通速度、短期缓存估算">旧记录估算</Badge>}
                                 {entry?.match && (
                                   <Tooltip>
                                     <TooltipTrigger asChild>
@@ -367,12 +355,14 @@ export function Statistics() {
                                   </TooltipTrigger>
                                   <TooltipContent side="top">
                                     <div className="text-[12px]">
-                                      在「定价设置」中为该模型 ID 添加规则
+                                      在「定价设置」中补齐该模型及对应计费档位
                                     </div>
                                   </TooltipContent>
                                 </Tooltip>
                               ) : (
-                                `$${entry.cost.toFixed(4)}`
+                                <div>${entry.cost.toFixed(4)}
+                                  {entry.fastRequests > 0 && <div className="text-[12px] text-muted-foreground">Fast ${entry.fastCost.toFixed(4)}</div>}
+                                </div>
                               )}
                             </td>
                             <td className="px-3 py-1.5 text-right tabular-nums">

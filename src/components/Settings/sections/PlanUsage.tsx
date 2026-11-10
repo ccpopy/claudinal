@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { type OauthUsage, type OauthUsageWindow } from "@/lib/ipc"
-import { resetCountdown, resetTime } from "@/lib/oauthUsage"
+import { extraScopedWeeklyLimits, resetCountdown, resetTime } from "@/lib/oauthUsage"
 import { cn } from "@/lib/utils"
 import { SettingsCard } from "./layout"
 import { LimitResetSection, type ResetAccount } from "./LimitReset"
@@ -23,9 +23,13 @@ export function PlanUsageSection({ data, error, loading, fetchedAt, onRefresh, a
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [])
-  const weekly = [
-    ["全部模型", data?.seven_day], ["Sonnet", data?.seven_day_sonnet], ["仅 Opus", data?.seven_day_opus]
-  ] as const
+  const weekly: { label: string; window?: OauthUsageWindow | null; allowance?: number }[] = [
+    { label: "全部模型", window: data?.seven_day },
+    ...extraScopedWeeklyLimits(data).map(limit => ({
+      label: limit.name, window: { utilization: limit.utilization, resets_at: limit.resetsAt }, allowance: limit.allowancePercent
+    })),
+    { label: "Sonnet", window: data?.seven_day_sonnet }, { label: "仅 Opus", window: data?.seven_day_opus }
+  ]
   return <>
     <SettingsCard className="space-y-5">
       <div className="space-y-2">
@@ -41,23 +45,24 @@ export function PlanUsageSection({ data, error, loading, fetchedAt, onRefresh, a
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
           <span className="break-words">{error}</span>
         </div>
-        {data && <p className="text-muted-foreground">以下为上次成功获取的数据，当前用量可能已变化。</p>}
+        {data && <p className="text-muted-foreground">订阅详情未能刷新，已保留可用用量。</p>}
         <Button variant="outline" size="sm" disabled={loading} onClick={onRefresh}>
           <RefreshCw className={loading ? "animate-spin" : ""} />{loading ? "正在重试…" : "重试"}
         </Button>
       </div>}
       {!data && !error && <p className="text-xs text-muted-foreground" role="status">{loading ? "正在加载计划用量…" : "暂未获取到计划用量"}</p>}
       {data?.five_hour && <UsageBar label="当前会话" sub={resetCountdown(data.five_hour.resets_at, now)} window={data.five_hour} />}
-      {weekly.some(([, window]) => window) && <>
+      {weekly.some(row => row.window) && <>
         <Separator />
         <div className="space-y-3">
           <div className="text-sm font-semibold">每周限额</div>
-          {weekly.map(([label, window]) => window && <UsageBar key={label} label={label}
-            sub={resetTime(window.resets_at) ? `${resetTime(window.resets_at)} 重置` : "重置时间暂未提供"} window={window} />)}
+          {weekly.map(({ label, window, allowance }, index) => window && <UsageBar key={index} label={label}
+            sub={(allowance === undefined ? "" : `最多占每周额度的 ${allowance}%，`)
+              + (resetTime(window.resets_at) ? `${resetTime(window.resets_at)} 重置` : "重置时间暂未提供")} window={window} />)}
         </div>
       </>}
       {fetchedAt > 0 && <div className="inline-flex items-center gap-1 text-[12px] text-muted-foreground">
-        <RefreshCw className="size-3" />{error ? "上次成功更新" : "最近更新"}：{new Date(fetchedAt).toLocaleTimeString("zh-CN")}
+        <RefreshCw className="size-3" />用量更新：{new Date(fetchedAt).toLocaleTimeString("zh-CN")}
       </div>}
     </SettingsCard>
 

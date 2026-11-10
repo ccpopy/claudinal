@@ -1,11 +1,9 @@
 import { emitSettingsBus } from "@/lib/settingsBus"
+import type { BillingUsage, ModelUsageAgg } from "@/lib/ipc"
 
 // 用户可配置的厂商/模型定价表，用于在 Statistics 重算 cost。
 //
-// 数据来源（2026-09-26 核对的官方标准价，单位 USD per 1M tokens）：
-// - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
-// - OpenAI:    https://developers.openai.com/api/docs/pricing
-// - DeepSeek:  https://api-docs.deepseek.com/quick_start/pricing
+// 数据来源为官方标准价（单位 USD per 1M tokens），各来源及校对日期见 PRICING_SOURCES。
 //
 // 匹配语义：组内规则按定义顺序自上而下匹配 model id，命中即停。pattern 使用 glob：
 // `*` 匹配任意字符序列、`?` 匹配单字符，大小写不敏感，需全字匹配（隐式 ^...$）。
@@ -25,6 +23,11 @@ export interface PricingRule {
   // 折扣/加成倍率，最终计费 = 标价 × multiplier。默认 1。
   // 例：DeepSeek 非高峰时段 → 0.5；某厂商加价 10% → 1.1。
   multiplier: number
+  cacheWrite1h?: number
+  fastMultiplier?: number
+  longContextThreshold?: number
+  longContextMultiplier?: number
+  usMultiplier?: number
 }
 
 export interface PricingGroup {
@@ -39,7 +42,15 @@ export interface PricingConfig {
   groups: PricingGroup[]
 }
 
-export const PRICING_CHECKED_AT = "2026-09-26"
+/** Bump whenever presets change: saved configs migrate once per revision. */
+export const PRICING_PRESET_REVISION = "2026-11-10.2"
+
+/** Official pricing pages and the date each one was last checked against the presets. */
+export const PRICING_SOURCES = [
+  { name: "Anthropic", url: "https://platform.claude.com/docs/en/about-claude/pricing", checkedAt: "2026-11-10" },
+  { name: "OpenAI", url: "https://developers.openai.com/api/docs/pricing", checkedAt: "2026-11-10" },
+  { name: "DeepSeek", url: "https://api-docs.deepseek.com/quick_start/pricing/", checkedAt: "2026-11-10" },
+] as const
 
 function preset(model: string, input: number, output: number, cacheRead: number, cacheWrite = 0): PricingRule {
   return { id: `preset-${model.replaceAll(".", "-")}`, pattern: model, input, output, cacheRead, cacheWrite, multiplier: 1 }
@@ -47,13 +58,14 @@ function preset(model: string, input: number, output: number, cacheRead: number,
 
 export const DEFAULT_PRICING: PricingConfig = {
   version: 1,
-  presetRevision: PRICING_CHECKED_AT,
+  presetRevision: PRICING_PRESET_REVISION,
   groups: [
     {
       id: "preset-anthropic", name: "Anthropic",
       // Standard global pricing. Cache writes use the 5-minute rate.
-      // Claude 4.6+ uses the same rate across the full 1M context window.
+      // Haiku 5.5 carries a per-request prompt-length tier; other current models are flat.
       rules: [
+        preset("claude-fable-5-2", 8, 40, 0.2, 10),
         preset("claude-fable-5-1", 10, 50, 0.25, 12.5),
         preset("claude-fable-5", 10, 50, 1, 12.5),
         preset("claude-opus-5-5", 4, 20, 0.2, 5),
@@ -63,21 +75,29 @@ export const DEFAULT_PRICING: PricingConfig = {
         preset("claude-opus-4-6", 5, 25, 0.5, 6.25),
         preset("claude-opus-4-5", 5, 25, 0.5, 6.25),
         preset("claude-sonnet-5", 2, 10, 0.2, 2.5),
+        preset("claude-sonnet-5-5", 2, 10, 0.1, 2.5),
         preset("claude-sonnet-4-6", 3, 15, 0.3, 3.75),
         preset("claude-sonnet-4-5", 3, 15, 0.3, 3.75),
         preset("claude-haiku-4-5", 1, 5, 0.1, 1.25),
+        { ...preset("claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125), longContextThreshold: 100_000, longContextMultiplier: 5 },
+        preset("claude-mythos-5-2", 8, 40, 0.2, 10),
         preset("claude-mythos-5-1", 10, 50, 0.25, 12.5),
         preset("claude-mythos-5", 10, 50, 1, 12.5),
-      ],
+      ].map(rule => ({ ...rule, cacheWrite1h: rule.input * 2,
+        fastMultiplier: ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"].includes(rule.pattern) ? 2 : undefined,
+        usMultiplier: ["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"].includes(rule.pattern) ? undefined : 1.1,
+      })),
     },
     {
       id: "preset-openai", name: "OpenAI",
       // Standard short-context rates. GPT-5.6 / GPT-6 have explicit cache writes.
       // Older models without a separate cache-write rate retain zero here.
       rules: [
-        preset("gpt-6-astra", 10, 50, 1, 12.5),
+        { ...preset("gpt-6-astra", 10, 50, 1, 12.5), fastMultiplier: 2, usMultiplier: 1.1 },
+        { ...preset("gpt-6.1-sol", 2, 10, 0.1, 2.5), fastMultiplier: 2, usMultiplier: 1.1 },
+        { ...preset("gpt-6.1-terra", 1, 5, 0.05, 1.25), fastMultiplier: 2, usMultiplier: 1.1 },
         preset("gpt-6-sol", 2, 10, 0.2, 2.5),
-        preset("gpt-6-luna", 0.1, 0.5, 0.01, 0.125),
+        { ...preset("gpt-6-luna", 0.1, 0.5, 0.01, 0.125), fastMultiplier: 2, usMultiplier: 1.1 },
         preset("gpt-5.6-sol", 4, 20, 0.4, 5),
         preset("gpt-5.6-terra", 2, 12, 0.2, 2.5),
         preset("gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25),
@@ -117,22 +137,40 @@ const LEGACY_PRESETS = [
   preset("deepseek-v4-pro", 1.74, 3.48, 0.0145),
 ].map((rule) => ({ ...rule, pattern: `*${rule.pattern}*` }))
 
+/** Revision that introduced a preset; the others shipped with the first one, 2026-09-26. */
+const PRESET_ADDED_AT: Record<string, string> = {
+  "preset-claude-fable-5-2": "2026-11-10",
+  "preset-claude-mythos-5-2": "2026-11-10",
+  "preset-claude-sonnet-5-5": PRICING_PRESET_REVISION,
+  "preset-claude-haiku-5-5": PRICING_PRESET_REVISION,
+  "preset-gpt-6-1-sol": PRICING_PRESET_REVISION,
+  "preset-gpt-6-1-terra": PRICING_PRESET_REVISION,
+}
+
+const ADVANCED_FIELDS = ["cacheWrite1h", "fastMultiplier", "longContextThreshold", "longContextMultiplier", "usMultiplier"] as const
+// The previous exact presets had no request-specific pricing fields.
+const PREVIOUS_PRESETS = DEFAULT_PRICING.groups.flatMap(group => group.rules.map(rule => ({
+  id: rule.id, pattern: rule.pattern, input: rule.input, output: rule.output,
+  cacheRead: rule.cacheRead, cacheWrite: rule.cacheWrite, multiplier: rule.multiplier,
+})))
+
 function samePriceRule(a: PricingRule, b: PricingRule): boolean {
   return a.id === b.id && a.pattern === b.pattern && a.input === b.input
     && a.output === b.output && a.cacheRead === b.cacheRead
     && a.cacheWrite === b.cacheWrite && a.multiplier === b.multiplier
+    && ADVANCED_FIELDS.every(field => a[field] === b[field])
 }
 
 /** Migrate only shipped defaults. Deliberately deleted groups/rules stay deleted. */
 export function migratePricing(config: PricingConfig): PricingConfig {
-  if (config.presetRevision === PRICING_CHECKED_AT) return config
+  if (config.presetRevision === PRICING_PRESET_REVISION) return config
   const latestRules = DEFAULT_PRICING.groups.flatMap((group) => group.rules)
   const next: PricingConfig = {
-    ...config, presetRevision: PRICING_CHECKED_AT,
+    ...config, presetRevision: PRICING_PRESET_REVISION,
     groups: config.groups.map((group) => ({
       ...group,
       rules: group.rules.map((rule) => {
-        const old = LEGACY_PRESETS.find((preset) => samePriceRule(rule, preset))
+        const old = [...LEGACY_PRESETS, ...PREVIOUS_PRESETS].find((preset) => samePriceRule(rule, preset))
         return old ? { ...latestRules.find((preset) => preset.id === old.id)! } : { ...rule }
       }),
     })),
@@ -142,6 +180,8 @@ export function migratePricing(config: PricingConfig): PricingConfig {
     if (!presetGroup) continue
     for (const rule of presetGroup.rules) {
       if (LEGACY_PRESETS.some((old) => old.id === rule.id)) continue
+      // A revisioned config already received older presets; a missing one was deleted.
+      if (config.presetRevision && (PRESET_ADDED_AT[rule.id] ?? "2026-09-26") <= config.presetRevision) continue
       if (next.groups.some((existing) => existing.rules.some((existingRule) => existingRule.id === rule.id))) continue
       // Respect existing custom rules, including a catch-all in another group.
       if (findRule(rule.pattern, next)) continue
@@ -168,7 +208,8 @@ function isPricingRule(v: unknown): v is PricingRule {
     typeof r.input === "number" &&
     typeof r.output === "number" &&
     typeof r.cacheRead === "number" &&
-    typeof r.cacheWrite === "number"
+    typeof r.cacheWrite === "number" &&
+    ADVANCED_FIELDS.every(field => r[field] === undefined || typeof r[field] === "number" && Number.isFinite(r[field]) && r[field] >= 0)
     // multiplier 在旧数据里可能缺失，loadPricing 时补默认 1
   )
 }
@@ -283,6 +324,9 @@ export interface TokenCounts {
   output: number
   cacheRead: number
   cacheCreate: number
+  cacheCreate1h?: number
+  speed?: string | null
+  inferenceGeo?: string | null
 }
 
 // 按规则重算 cost；规则缺失时返回 null（UI 显示 — + 警告）。
@@ -292,10 +336,40 @@ export function recomputeCost(
   rule: PricingRule | null
 ): number | null {
   if (!rule) return null
-  const input = (tokens.input || 0) * rule.input
-  const output = (tokens.output || 0) * rule.output
-  const cacheRead = (tokens.cacheRead || 0) * rule.cacheRead
-  const cacheCreate = (tokens.cacheCreate || 0) * rule.cacheWrite
-  const m = typeof rule.multiplier === "number" ? rule.multiplier : 1
-  return ((input + output + cacheRead + cacheCreate) / 1_000_000) * m
+  if (tokens.speed && tokens.speed !== "standard" && tokens.speed !== "fast") return null
+  if (tokens.speed === "fast" && rule.fastMultiplier === undefined) return null
+  if (tokens.cacheCreate1h && rule.cacheWrite1h === undefined) return null
+  if (tokens.inferenceGeo === "us" && rule.usMultiplier === undefined) return null
+  const long = rule.longContextThreshold !== undefined
+    && tokens.input + tokens.cacheRead + tokens.cacheCreate > rule.longContextThreshold
+  if (long && rule.longContextMultiplier === undefined) return null
+  const input = tokens.input * rule.input
+  const output = tokens.output * rule.output
+  const cacheRead = tokens.cacheRead * rule.cacheRead
+  const cacheCreate = (tokens.cacheCreate - (tokens.cacheCreate1h ?? 0)) * rule.cacheWrite
+    + (tokens.cacheCreate1h ?? 0) * (rule.cacheWrite1h ?? 0)
+  return ((input + output + cacheRead + cacheCreate) / 1_000_000) * rule.multiplier
+    * (tokens.speed === "fast" ? rule.fastMultiplier! : 1)
+    * (long ? rule.longContextMultiplier! : 1)
+    * (tokens.inferenceGeo === "us" ? rule.usMultiplier! : 1)
+}
+
+export function recomputeModelCost(model: ModelUsageAgg, rule: PricingRule | null) {
+  const requests: BillingUsage[] = model.billing?.length ? model.billing : [{
+    input_tokens: model.input_tokens, output_tokens: model.output_tokens,
+    cache_read_input_tokens: model.cache_read_input_tokens,
+    cache_creation_input_tokens: model.cache_creation_input_tokens,
+  }]
+  let sum = 0, fastCost = 0, fastRequests = 0, complete = true, estimated = false
+  for (const request of requests) {
+    const cost = recomputeCost({ input: request.input_tokens, output: request.output_tokens,
+      cacheRead: request.cache_read_input_tokens, cacheCreate: request.cache_creation_input_tokens,
+      cacheCreate1h: request.cache_creation_1h_input_tokens, speed: request.speed,
+      inferenceGeo: request.inference_geo }, rule)
+    if (cost === null) complete = false
+    else sum += cost
+    if (request.speed === "fast") { fastRequests++; fastCost += cost ?? 0 }
+    if (!request.speed || request.cache_creation_input_tokens > 0 && request.cache_creation_1h_input_tokens === undefined) estimated = true
+  }
+  return { cost: complete ? sum : null, fastCost, fastRequests, estimated }
 }

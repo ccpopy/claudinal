@@ -4,6 +4,7 @@ pub mod reader;
 pub mod search;
 pub mod stats;
 pub mod store;
+mod usage;
 pub mod watcher;
 
 pub use index::{list_project_sessions, list_recent_sessions_all, GlobalSessionMeta};

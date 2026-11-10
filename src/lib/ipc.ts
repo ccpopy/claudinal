@@ -1180,12 +1180,34 @@ export interface OauthUsageExtra {
   utilization: number | null
 }
 
+/** `kind` observed: session, weekly_all, weekly_scoped (model-scoped weekly limit). */
+export interface OauthUsageLimit {
+  kind: string
+  group?: string
+  percent: number
+  severity?: string
+  resets_at: string | null
+  scope: { model: { id: string | null; display_name: string | null } | null; surface?: unknown } | null
+  is_active?: boolean
+}
+
+/** `limit_index` points into `limits`. */
+export interface OauthUsageScopedShare {
+  limit_index: number
+  used_percent_of_weekly: number
+  allowance_percent_of_weekly: number
+}
+
 export interface OauthUsage {
   five_hour?: OauthUsageWindow
   seven_day?: OauthUsageWindow
   seven_day_opus?: OauthUsageWindow | null
   seven_day_sonnet?: OauthUsageWindow | null
+  /** CLI rate-limit events only: the model-scoped weekly bucket (`weekly_scoped` row). */
+  seven_day_overage_included?: OauthUsageWindow
   extra_usage?: OauthUsageExtra
+  limits?: OauthUsageLimit[]
+  weekly_scoped_shares?: OauthUsageScopedShare[]
   [k: string]: unknown
 }
 
@@ -1254,12 +1276,20 @@ export async function detectEffortLevels(): Promise<string[]> {
   }
 }
 
-export interface ModelUsageAgg {
+export interface BillingUsage {
+  message_id?: string
   input_tokens: number
   output_tokens: number
   cache_read_input_tokens: number
   cache_creation_input_tokens: number
+  cache_creation_1h_input_tokens?: number
+  speed?: string | null
+  inference_geo?: string | null
+}
+
+export interface ModelUsageAgg extends BillingUsage {
   cost_usd: number
+  billing?: BillingUsage[]
 }
 
 export interface GlobalUsage {

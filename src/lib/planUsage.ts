@@ -1,11 +1,13 @@
 import { fetchOauthUsage, getAuthStatus, invalidateOauthUsageRequest, type AuthStatus, type OauthUsage, type OauthUsageWindow } from "@/lib/ipc"
 import { isOfficialApi } from "@/lib/oauthUsage"
 
-/** CLI events refresh windows on every response; the usage API is only a seed. */
+/** CLI events refresh windows on every response; the usage API supplies the other rows. */
 const FRESH_MS = 5 * 60_000
 const MIN_API_INTERVAL_MS = 60_000
 const MIN_FORCED_INTERVAL_MS = 10_000
 const RATE_LIMIT_BACKOFF_MS = 5 * 60_000
+const CLI_WINDOWS = ["five_hour", "seven_day", "seven_day_overage_included"] as const
+type CliWindows = Partial<Pick<OauthUsage, typeof CLI_WINDOWS[number]>>
 
 export interface PlanUsageSnapshot {
   usage: OauthUsage | null
@@ -18,15 +20,17 @@ export interface PlanUsageSnapshot {
 type Clock = () => number
 
 /**
- * `rate_limit_event.rate_limit_info.unifiedWindows` carries both plan windows
+ * `rate_limit_event.rate_limit_info.unifiedWindows` carries the plan windows
  * with utilization as a 0-1 fraction and resetsAt in Unix seconds (verified
  * against the usage API: 0.46 ↔ 47, 0.26 ↔ 26, same reset instant).
+ * `seven_day_overage_included` is the model-scoped weekly bucket, sent only to
+ * accounts that have one.
  */
-export function windowsFromRateLimitInfo(info: unknown): Partial<Pick<OauthUsage, "five_hour" | "seven_day">> | null {
+export function windowsFromRateLimitInfo(info: unknown): CliWindows | null {
   const windows = record(record(info)?.unifiedWindows)
   if (!windows) return null
-  const out: Partial<Pick<OauthUsage, "five_hour" | "seven_day">> = {}
-  for (const key of ["five_hour", "seven_day"] as const) {
+  const out: CliWindows = {}
+  for (const key of CLI_WINDOWS) {
     const window = record(windows[key])
     const utilization = window?.utilization
     const resetsAt = window?.resetsAt
@@ -48,13 +52,15 @@ export class PlanUsageStore {
   private snapshot: PlanUsageSnapshot = { usage: null, source: null, updatedAt: 0, loading: false, error: null }
   private listeners = new Set<() => void>()
   private lastApiAt = -Infinity
+  /** Last applied usage API response; CLI events never make API-only rows fresh. */
+  private apiDataAt = -Infinity
   private backoffUntil = 0
   private inflight: Promise<void> | null = null
   private epoch = 0
   private requestEpoch = 0
   private accountKey: string | null | undefined
   private accountRevision = 0
-  private cliRevision = { five_hour: 0, seven_day: 0 }
+  private cliRevision = { five_hour: 0, seven_day: 0, seven_day_overage_included: 0 }
 
   constructor(
     private load: () => Promise<OauthUsage> = fetchOauthUsage,
@@ -71,12 +77,14 @@ export class PlanUsageStore {
     for (const listener of this.listeners) listener()
   }
 
-  /** Merge CLI windows, keeping API-only rows (per-model weekly, extra usage). */
+  /** Merge CLI windows, keeping API-only rows (limits, resets, extra usage). */
   acceptRateLimitInfo = (info: unknown, sourceEpoch: number) => {
     const windows = windowsFromRateLimitInfo(info)
     if (!windows || !this.official() || this.accountKey === null || sourceEpoch !== this.epoch) return
-    for (const key of ["five_hour", "seven_day"] as const) if (windows[key]) this.cliRevision[key]++
-    this.publish({ usage: { ...this.snapshot.usage, ...windows }, source: "cli", updatedAt: this.now(), error: null })
+    for (const key of CLI_WINDOWS) if (windows[key]) this.cliRevision[key]++
+    this.publish({ usage: { ...this.snapshot.usage, ...windows }, source: "cli", updatedAt: this.now() })
+    // Activity, not a timer, keeps API-only rows current and retries a failed seed.
+    if (this.apiDataAt === -Infinity || this.now() - this.lastApiAt >= FRESH_MS) void this.refresh()
   }
 
   /** Shared identity survives the Account page being closed/reopened. */
@@ -101,6 +109,7 @@ export class PlanUsageStore {
   /** A quota reset invalidates numbers, but the same account's runtimes survive. */
   invalidateUsage = () => {
     this.requestEpoch++
+    this.apiDataAt = -Infinity
     invalidateOauthUsageRequest()
     this.inflight = null
     this.publish({ usage: null, source: null, updatedAt: 0, loading: false, error: null })
@@ -113,7 +122,7 @@ export class PlanUsageStore {
     }
     if (this.inflight) return this.inflight
     const now = this.now()
-    const fresh = !!this.snapshot.usage && now - this.snapshot.updatedAt < FRESH_MS
+    const fresh = now - this.apiDataAt < FRESH_MS
     if (now < this.backoffUntil) return Promise.resolve()
     if (options.force ? now - this.lastApiAt < MIN_FORCED_INTERVAL_MS : fresh || now - this.lastApiAt < MIN_API_INTERVAL_MS) {
       return Promise.resolve()
@@ -124,9 +133,10 @@ export class PlanUsageStore {
     this.publish({ loading: true })
     const request = this.load().then((usage) => {
       if (epoch !== this.requestEpoch || !this.official()) return
+      this.apiDataAt = this.now()
       // Per-window revisions also handle partial events and equal clock ticks.
-      const newer: Partial<OauthUsage> = {}
-      for (const key of ["five_hour", "seven_day"] as const) {
+      const newer: CliWindows = {}
+      for (const key of CLI_WINDOWS) {
         if (this.cliRevision[key] !== cliRevision[key] && this.snapshot.usage?.[key]) newer[key] = this.snapshot.usage[key]
       }
       const cliNewer = Object.keys(newer).length > 0
@@ -141,7 +151,7 @@ export class PlanUsageStore {
       const message = String(error)
       if (/HTTP 429/.test(message)) this.backoffUntil = this.now() + RATE_LIMIT_BACKOFF_MS
       // Keep the last known numbers; only surface why they did not refresh.
-      if (this.cliRevision.five_hour === cliRevision.five_hour && this.cliRevision.seven_day === cliRevision.seven_day) this.publish({ error: message })
+      this.publish({ error: message })
     }).finally(() => {
       if (epoch !== this.requestEpoch) return
       this.inflight = null
