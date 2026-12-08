@@ -2,6 +2,12 @@ import { invoke } from "@tauri-apps/api/core"
 import { listen, type UnlistenFn } from "@tauri-apps/api/event"
 import type { ClaudeEvent, ProxyStatusEvent } from "../types/events"
 import type { ClaudeWorkspaceTrustInfo } from "./claudeWorkspaceTrust"
+import type {
+  CollabPermissionPolicy,
+  CollabRuntimeSettings,
+  CollabWorkspaceMode,
+  CustomAcpProviderConfig
+} from "./collabSettings"
 import { emitSettingsBus } from "./settingsBus"
 
 export interface AppRuntimeInfo {
@@ -30,6 +36,7 @@ export type SpawnArgs = {
   collabMcpEnabled?: boolean | null
   collabProviderPaths?: Record<string, string> | null
   collabEnabledProviders?: string[] | null
+  collabSettings?: CollabRuntimeSettings | null
   fileCheckpointing?: boolean
   forwardSubagentText?: boolean
   promptSuggestions?: boolean
@@ -841,10 +848,28 @@ export async function authOpenLoginTerminal(useConsole: boolean): Promise<void> 
   return invoke("auth_open_login_terminal", { useConsole })
 }
 
+export type {
+  CollabPermissionPolicy,
+  CollabRuntimeSettings,
+  CollabWorkspaceMode,
+  CustomAcpProviderConfig
+} from "./collabSettings"
+
+export type CollabProviderProtocol =
+  | "acp"
+  | "native_codex"
+  | "native_claude"
+  | "native_opencode"
+
 export interface CollabProviderStatus {
   id: string
   label: string
+  protocol: CollabProviderProtocol
   installed: boolean
+  ready: boolean
+  isCustom: boolean
+  supportsSessionPersistence: boolean
+  supportsStreaming: boolean
   path: string | null
   version: string | null
   helpOk: boolean
@@ -852,6 +877,8 @@ export interface CollabProviderStatus {
   missingFlags: string[]
   docsUrl: string
   message: string
+  permissionCaveat?: string | null
+  authHint?: string | null
 }
 
 export interface CollabProviderPathOverride {
@@ -862,7 +889,8 @@ export interface CollabProviderPathOverride {
 export interface CollabFileChange {
   path: string
   changeType: string
-  allowed: boolean
+  allowed: boolean | null
+  diffPreview?: string | null
 }
 
 export interface CollabAgentRun {
@@ -930,92 +958,336 @@ export interface CollabFlow {
   steps: CollabStep[]
 }
 
-export interface CollabCommandResult {
-  flow: CollabFlow
-  stepId: string
+export interface WorkerConfigOptionChoice {
+  value: string
+  name: string
+  description?: string | null
+}
+
+export interface WorkerConfigOption {
+  id: string
+  name: string
+  category?: string | null
+  currentValue: string
+  options: WorkerConfigOptionChoice[]
+}
+
+export interface WorkerUsage {
+  usedTokens: number
+  contextSize?: number | null
+}
+
+export interface NormalizedEntry {
+  id: string
+  seq: number
+  kind: string
+  title?: string | null
+  text?: string | null
+  toolCallId?: string | null
+  toolKind?: string | null
+  toolStatus?: string | null
+  diffPath?: string | null
+  oldText?: string | null
+  newText?: string | null
+  createdAt: string
+}
+
+export interface PermissionOption {
+  optionId: string
+  name: string
+  kind: string
+}
+
+export interface PendingPermissionRequest {
+  id: string
+  swarmId: string
+  workerName: string
+  toolCallId?: string | null
+  title: string
+  kind?: string | null
+  rawInput?: unknown | null
+  options: PermissionOption[]
+  createdAt: string
+}
+
+export interface BoardMessage {
+  seq: number
+  id: string
+  swarmId: string
+  author: string
+  authorProvider?: string | null
+  mentions: string[]
+  tags: string[]
+  text: string
+  replyToSeq?: number | null
+  createdAt: string
+}
+
+export interface SwarmWorker {
+  id: string
+  name: string
+  role: string
+  provider: string
+  protocol: string
+  model?: string | null
+  thoughtLevel?: string | null
+  mode?: string | null
+  workspaceMode: string
+  cwd: string
+  worktreeBranch?: string | null
+  writeAllowed: boolean
+  allowedPaths: string[]
+  permissionPolicy: string
+  permissionCaveat?: string | null
+  clearOnNewTask: boolean
+  status: string
+  externalSessionId?: string | null
+  configOptions: WorkerConfigOption[]
+  entries: NormalizedEntry[]
+  changedFiles: CollabFileChange[]
+  changeNotice?: string | null
+  challengeRound: number
+  usage?: WorkerUsage | null
+  lastSummary?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SwarmSession {
+  id: string
+  title: string
+  goal: string
+  cwd: string
+  claudeSessionId?: string | null
+  mode: string
+  status: string
+  maxWorkers: number
+  maxChallengeRounds: number
+  createdAt: string
+  updatedAt: string
+  lastSeq: number
+  workers: SwarmWorker[]
+  board: BoardMessage[]
+  verifications: CollabVerificationRecord[]
+  pendingPermissions: PendingPermissionRequest[]
+}
+
+export type CollabEvent =
+  | { type: "swarmUpdated"; swarmId: string; swarm: SwarmSession }
+  | { type: "boardMessage"; swarmId: string; message: BoardMessage }
+  | { type: "workerUpdated"; swarmId: string; worker: SwarmWorker }
+  | {
+      type: "workerEntry"
+      swarmId: string
+      workerName: string
+      entry: NormalizedEntry
+      append?: boolean
+    }
+  | {
+      type: "permissionRequested"
+      swarmId: string
+      request: PendingPermissionRequest
+    }
+  | {
+      type: "permissionResolved"
+      swarmId: string
+      requestId: string
+    }
+  | { type: "swarmDeleted"; swarmId: string }
+
+export interface CollabCreateSwarmRequest {
+  cwd: string
+  title: string
+  goal: string
+  claudeSessionId?: string | null
+  mode?: string | null
+  maxWorkers?: number | null
+  maxChallengeRounds?: number | null
+  settings?: CollabRuntimeSettings | null
+}
+
+export interface CollabAddWorkerRequest {
+  swarmId: string
+  name: string
+  role: string
+  provider: string
+  brief: string
+  workspaceMode?: CollabWorkspaceMode | null
+  writeAllowed?: boolean | null
+  allowedPaths?: string[] | null
+  permissionPolicy?: CollabPermissionPolicy | null
+  model?: string | null
+  thoughtLevel?: string | null
+  mode?: string | null
+  clearOnNewTask?: boolean | null
+}
+
+export interface CollabSendWorkerRequest {
+  swarmId: string
+  workerName: string
+  message: string
+  challenge?: boolean | null
+}
+
+export interface CollabPostBoardRequest {
+  swarmId: string
+  author?: string | null
+  text: string
+  replyToSeq?: number | null
+  wakeMentions?: boolean | null
+}
+
+export interface CollabVerifySwarmRequest {
+  swarmId: string
+  command: string
+  cwd?: string | null
+  workerName?: string | null
 }
 
 export async function collabDetectProviders(
-  overrides?: CollabProviderPathOverride[]
+  overrides?: CollabProviderPathOverride[],
+  customAcpProviders?: CustomAcpProviderConfig[]
 ): Promise<CollabProviderStatus[]> {
   return invoke<CollabProviderStatus[]>("collab_detect_providers", {
-    overrides: overrides ?? null
+    overrides: overrides ?? null,
+    customAcpProviders: customAcpProviders ?? null
   })
 }
 
 export async function collabDetectProvider(
   provider: string,
-  overrides?: CollabProviderPathOverride[]
+  overrides?: CollabProviderPathOverride[],
+  customAcpProviders?: CustomAcpProviderConfig[]
 ): Promise<CollabProviderStatus> {
   return invoke<CollabProviderStatus>("collab_detect_provider", {
+    provider,
+    overrides: overrides ?? null,
+    customAcpProviders: customAcpProviders ?? null
+  })
+}
+
+export async function collabProbeAcpProvider(
+  provider: string,
+  overrides?: CollabProviderPathOverride[],
+  customAcpProviders?: CustomAcpProviderConfig[]
+): Promise<CollabProviderStatus> {
+  return invoke<CollabProviderStatus>("collab_probe_acp_provider", {
+    provider,
+    overrides: overrides ?? null,
+    customAcpProviders: customAcpProviders ?? null
+  })
+}
+
+export async function collabOpenProviderLogin(
+  provider: string,
+  overrides?: CollabProviderPathOverride[]
+): Promise<void> {
+  return invoke("collab_open_provider_login", {
     provider,
     overrides: overrides ?? null
   })
 }
 
+export async function collabListSwarms(
+  cwd?: string | null
+): Promise<SwarmSession[]> {
+  return invoke<SwarmSession[]>("collab_list_swarms", { cwd: cwd ?? null })
+}
+
+export async function collabReadSwarm(swarmId: string): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_read_swarm", { swarmId })
+}
+
+export async function collabCreateSwarm(
+  req: CollabCreateSwarmRequest
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_create_swarm", { req })
+}
+
+export async function collabAddWorker(
+  req: CollabAddWorkerRequest,
+  settings?: CollabRuntimeSettings
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_add_worker", { req, settings })
+}
+
+export async function collabSendWorker(
+  req: CollabSendWorkerRequest
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_send_worker", { req })
+}
+
+export async function collabPostBoard(
+  req: CollabPostBoardRequest
+): Promise<BoardMessage> {
+  return invoke<BoardMessage>("collab_post_board", { req })
+}
+
+export async function collabCancelWorker(
+  swarmId: string,
+  workerName: string
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_cancel_worker", { swarmId, workerName })
+}
+
+export async function collabCloseWorker(
+  swarmId: string,
+  workerName: string,
+  cleanupWorktree?: boolean
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_close_worker", {
+    swarmId,
+    workerName,
+    cleanupWorktree: cleanupWorktree ?? false
+  })
+}
+
+export async function collabSetWorkerConfig(
+  swarmId: string,
+  workerName: string,
+  configId: string,
+  value: string
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_set_worker_config", {
+    swarmId,
+    workerName,
+    configId,
+    value
+  })
+}
+
+export async function collabResolvePermission(
+  swarmId: string,
+  requestId: string,
+  optionId?: string | null,
+  cancelled?: boolean
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_resolve_permission", {
+    swarmId,
+    requestId,
+    optionId: optionId ?? null,
+    cancelled: cancelled ?? false
+  })
+}
+
+export async function collabVerifySwarm(
+  req: CollabVerifySwarmRequest
+): Promise<SwarmSession> {
+  return invoke<SwarmSession>("collab_verify_swarm", { req })
+}
+
+export async function collabDeleteSwarm(swarmId: string, discardWorktrees = false): Promise<string[] | null> {
+  return invoke<string[] | null>("collab_delete_swarm", { swarmId, discardWorktrees })
+}
+
+export async function onCollabEvent(
+  handler: (event: CollabEvent) => void
+): Promise<UnlistenFn> {
+  return listen<CollabEvent>("collab:event", (event) => handler(event.payload))
+}
+
 export async function collabListFlows(cwd?: string | null): Promise<CollabFlow[]> {
   return invoke<CollabFlow[]>("collab_list_flows", { cwd: cwd ?? null })
-}
-
-export async function collabReadFlow(flowId: string): Promise<CollabFlow> {
-  return invoke<CollabFlow>("collab_read_flow", { flowId })
-}
-
-export async function collabStartFlow(args: {
-  cwd: string
-  userPrompt: string
-  claudeSessionId?: string | null
-}): Promise<CollabFlow> {
-  return invoke<CollabFlow>("collab_start_flow", { req: args })
-}
-
-export async function collabDelegate(args: {
-  flowId: string
-  cwd: string
-  provider: string
-  prompt: string
-  responsibilityScope: string
-  allowedPaths?: string[]
-  writeAllowed?: boolean
-  model?: string | null
-  approvalMode?: string | null
-}): Promise<CollabCommandResult> {
-  return invoke<CollabCommandResult>("collab_delegate", {
-    req: {
-      ...args,
-      allowedPaths: args.allowedPaths ?? [],
-      writeAllowed: args.writeAllowed ?? false,
-      model: args.model ?? null,
-      approvalMode: args.approvalMode ?? null
-    }
-  })
-}
-
-export async function collabRecordApproval(args: {
-  flowId: string
-  stepId: string
-  decision: "approve" | "reject" | "cancel"
-  note?: string | null
-}): Promise<CollabFlow> {
-  return invoke<CollabFlow>("collab_record_approval", {
-    req: { ...args, note: args.note ?? null }
-  })
-}
-
-export async function collabRunVerification(args: {
-  flowId: string
-  stepId?: string | null
-  cwd?: string | null
-  command: string
-}): Promise<CollabCommandResult> {
-  return invoke<CollabCommandResult>("collab_run_verification", {
-    req: {
-      flowId: args.flowId,
-      stepId: args.stepId ?? null,
-      cwd: args.cwd ?? null,
-      command: args.command
-    }
-  })
 }
 
 export async function watchSessions(cwd: string): Promise<void> {

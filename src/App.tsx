@@ -70,8 +70,12 @@ import {
   readSessionSidecar,
   patchSessionSidecar,
   deleteSessionJsonl,
+  collabListSwarms,
+  onCollabEvent,
+  type CollabEvent,
   type PermissionRequestPayload,
-  type SessionMeta
+  type SessionMeta,
+  type SwarmSession
 } from "@/lib/ipc"
 import type { ReviewRunDiff } from "@/lib/diff"
 import { RunReviewLifecycle, crossesWrittenInputBoundary, type ReviewStatus } from "@/lib/runReviewLifecycle"
@@ -127,7 +131,8 @@ import {
 import {
   enabledProviderList,
   loadCollabSettings,
-  providerPathEnv
+  providerPathEnv,
+  toCollabRuntimeSettings
 } from "@/lib/collabSettings"
 import { getProjectEnv, loadProjectEnvStore } from "@/lib/projectEnv"
 import { saveMcpStatusCache } from "@/lib/mcp"
@@ -516,14 +521,71 @@ const COLLAB_PROMPT_SEPARATOR = "\n\n用户需求：\n"
 
 function buildCollaborationPrompt(text: string, cfg: ReturnType<typeof loadCollabSettings>) {
   const enabledProviders = enabledProviderList(cfg)
-  // 包装尽量短，避免污染 AI title 和侧栏会话标题；详细职责放在 collab_status 工具返回里，
-  // Claude 自己第一次调用 collab_status 时获取。
+  const workspaceLabel =
+    cfg.defaultWorkspaceMode === "worktree"
+      ? "worktree（独立 Git Worktree 隔离）"
+      : "inherit（共享工作区）"
+  const writeLabel = cfg.allowWrites
+    ? "允许写入（需显式声明 writeAllowed=true 与 allowedPaths）"
+    : "默认只读分析与评审"
+  // 包装尽量短，避免污染 AI title 和侧栏会话标题；详细职责放在 swarm_status 工具返回里，
+  // Claude 自己第一次调用 swarm_status 时获取。
   const header = [
-    `${COLLAB_PREFIX_TAG} 请使用已加载的 claudinal_collab MCP 工具按线性步骤完成本任务。`,
-    `规则：先 collab_start_flow，再 collab_delegate；写入步骤必须显式 writeAllowed=true 与 allowedPaths；下一步必须等上一步 approved 或 verified。`,
-    `Agent：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；用户未指定时使用默认。`
+    `${COLLAB_PREFIX_TAG} 你是蜂群协调者（Swarm Coordinator），请使用已加载的 claudinal_collab MCP 工具组织多 Agent 协同完成本任务。`,
+    `流程：先 swarm_status 查看可用 Agent 与策略 → swarm_create 创建蜂群 → 按需并行 swarm_add_worker（支持 Antigravity ACP / Codex / Claude / OpenCode / 自定义 ACP）→ 通过 swarm_board_post 与 swarm_send 开展多 Agent 讨论及最多 ${cfg.maxChallengeRounds} 轮对抗审查 → swarm_wait 等待进展 → swarm_verify 独立验证并汇总结论。`,
+    `配置：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；工作区 ${workspaceLabel}；写入策略：${writeLabel}；最大并发 ${cfg.maxWorkers}。`
   ].join("\n")
   return `${header}${COLLAB_PROMPT_SEPARATOR}${text}`
+}
+
+function sameCollabWorkspace(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false
+  const normalize = (p: string) => p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  return normalize(a) === normalize(b)
+}
+
+function reduceCollabBadgeSwarms(
+  swarms: readonly SwarmSession[],
+  event: CollabEvent,
+  projectCwd: string
+): SwarmSession[] {
+  switch (event.type) {
+    case "swarmUpdated": {
+      if (!sameCollabWorkspace(event.swarm.cwd, projectCwd)) return [...swarms]
+      const idx = swarms.findIndex((s) => s.id === event.swarm.id)
+      if (idx >= 0) {
+        const copy = [...swarms]
+        copy[idx] = event.swarm
+        return copy
+      }
+      return [event.swarm, ...swarms]
+    }
+    case "workerUpdated":
+      return swarms.map((s) => {
+        if (s.id !== event.swarmId) return s
+        const exists = s.workers.some((w) => w.id === event.worker.id || w.name === event.worker.name)
+        const workers = exists
+          ? s.workers.map((w) => (w.id === event.worker.id || w.name === event.worker.name ? event.worker : w))
+          : [...s.workers, event.worker]
+        return { ...s, workers }
+      })
+    case "permissionRequested":
+      return swarms.map((s) => {
+        if (s.id !== event.swarmId) return s
+        const exists = s.pendingPermissions.some((p) => p.id === event.request.id)
+        return exists ? s : { ...s, pendingPermissions: [...s.pendingPermissions, event.request] }
+      })
+    case "permissionResolved":
+      return swarms.map((s) =>
+        s.id !== event.swarmId
+          ? s
+          : { ...s, pendingPermissions: s.pendingPermissions.filter((p) => p.id !== event.requestId) }
+      )
+    case "swarmDeleted":
+      return swarms.filter((s) => s.id !== event.swarmId)
+    default:
+      return [...swarms]
+  }
 }
 
 function currentAuthorizationRevision(): string {
@@ -846,6 +908,7 @@ export default function App() {
   const [diffScope, setDiffScope] = useState<DiffPanelScope>({ kind: "all" })
   const [diffInitialPath, setDiffInitialPath] = useState<string | null>(null)
   const [showCollabFlow, setShowCollabFlow] = useState(false)
+  const [collabSwarms, setCollabSwarms] = useState<SwarmSession[]>([])
   const [showSubagents, setShowSubagents] = useState(false)
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null)
   const [collabSettingsTick, setCollabSettingsTick] = useState(0)
@@ -2459,7 +2522,8 @@ export default function App() {
         mcpConfig: cfg.permissionMcpConfig.trim() || null,
         collabMcpEnabled: collabCfg.enabled,
         collabProviderPaths: providerPathEnv(collabCfg),
-        collabEnabledProviders: enabledProviderList(collabCfg)
+        collabEnabledProviders: enabledProviderList(collabCfg),
+        collabSettings: collabCfg.enabled ? toCollabRuntimeSettings(collabCfg) : undefined
       })
       owner.fork = null
       const runtimeCapabilities = await claudeCapabilities(id).catch(() => null)
@@ -3966,6 +4030,61 @@ export default function App() {
     return loadCollabSettings().enabled
   }, [collabSettingsTick])
 
+  useEffect(() => {
+    const cwd = project?.cwd ?? null
+    if (!cwd) {
+      setCollabSwarms([])
+      return
+    }
+    let disposed = false
+    let unlisten: UnlistenFn | null = null
+
+    collabListSwarms(cwd)
+      .then((list) => {
+        if (!disposed) setCollabSwarms(list)
+      })
+      .catch((error) => {
+        console.error("[collab] failed to load project swarms for header badge:", error)
+      })
+
+    onCollabEvent((event) => {
+      if (disposed) return
+      setCollabSwarms((prev) => reduceCollabBadgeSwarms(prev, event, cwd))
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch((error) => {
+        console.error("[collab] failed to listen to collab:event:", error)
+      })
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [project?.cwd])
+
+  const { collabActiveCount, collabAttentionCount } = useMemo(() => {
+    let active = 0
+    let attention = 0
+    for (const swarm of collabSwarms) {
+      attention += swarm.pendingPermissions.length
+      for (const worker of swarm.workers) {
+        if (worker.status === "auth_required") {
+          attention += 1
+        } else if (
+          worker.status === "working" ||
+          worker.status === "starting" ||
+          worker.status === "waiting_permission"
+        ) {
+          active += 1
+        }
+      }
+    }
+    return { collabActiveCount: active, collabAttentionCount: attention }
+  }, [collabSwarms])
+
   return (
     <TooltipProvider>
       <>
@@ -4103,6 +4222,8 @@ export default function App() {
                     setShowCollabFlow(true)
                   }}
                   collabEnabled={collabEnabled}
+                  collabActiveCount={collabActiveCount}
+                  collabAttentionCount={collabAttentionCount}
                   onShowSubagents={() => openSubagents()}
                   subagentCount={activeSubagents.length}
                   runningSubagentCount={activeRunningSubagentCount}

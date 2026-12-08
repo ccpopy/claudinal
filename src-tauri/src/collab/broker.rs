@@ -1,0 +1,5561 @@
+//! In-app Swarm Host Broker for Claudinal V2 collaboration ("协同").
+//!
+//! Owns:
+//! - Managed Tauri state (`CollabBroker`) with loopback TCP NDJSON IPC server
+//!   (bearer-token scoped for Coordinator vs Worker roles, enforcing `MaxDepth = 1`).
+//! - Live persistent worker lifecycle for both ACP v1 agents (`agy acp`,
+//!   `codex-acp`, `opencode acp`, custom ACP servers) and native CLIs
+//!   (`codex exec --json`, `claude -p --output-format stream-json`, `opencode run --format json`).
+//! - Shared message board (`#seq`, `@mentions`, `[TAGS]`), auto-waking mentioned
+//!   peer workers with `max_challenge_rounds` circuit breaker, and zero-polling
+//!   `wait_for_board` event wakeups.
+//! - Real-time `collab:event` Tauri event emission + atomic disk persistence.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+use crate::child_process::{disable_socket_inheritance, hide_tokio_window};
+use crate::collab::acp::{
+    is_auth_required_error, resolve_spawn_command, AcpAgentCapabilities, AcpClient, AcpError,
+    AcpLaunchConfig, AcpMcpServer, AcpPermissionRequest, AcpUpdateEvent, PARENT_HOST_ENV_KEYS,
+};
+use crate::collab::changes::{finish_turn_changes, normalize_allowed_paths};
+use crate::collab::providers::{
+    detect_providers_with_custom, provider_path_overrides_from_env, resolve_provider_launch,
+    ProviderPathOverride, ResolvedProviderLaunch,
+};
+use crate::collab::store::{
+    append_board_jsonl_in, delete_swarm_in, list_swarms_in, normalize_cwd_for_match, now_rfc3339,
+    preview, read_swarm_in, resolve_runtime_session_id, v2_storage_root, write_swarm_in,
+    write_text, VerificationRecord,
+};
+use crate::collab::types::{
+    normalize_worker_name, parse_board_mentions, parse_board_tags, BoardMessage, CollabEvent,
+    CollabRuntimeSettings, NormalizedEntry, PendingPermissionRequest, SwarmSession, SwarmWorker,
+    WorkerConfigOption, WorkerUsage,
+};
+use crate::collab::worktree::{
+    create_worker_worktree_in, remove_worker_worktree_in, WorkerWorktree,
+};
+use crate::error::{Error, Result};
+use crate::proc::ProcessTree;
+
+/// Maximum single NDJSON frame accepted over the localhost broker TCP socket (4 MiB).
+const MAX_BROKER_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum stored normalized entries per worker to keep state JSON & IPC light.
+const MAX_WORKER_ENTRIES: usize = 400;
+/// Maximum characters stored inside a single entry's text payload.
+const MAX_ENTRY_TEXT_CHARS: usize = 64 * 1024;
+/// Maximum characters stored in `worker.last_summary` and auto-posted board summaries.
+const MAX_SUMMARY_CHARS: usize = 2400;
+/// Default timeout for a single native CLI worker turn (10 minutes).
+const NATIVE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default timeout for a single ACP prompt turn (15 minutes).
+const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(900);
+/// Default timeout for swarm shell verification commands (5 minutes).
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard cap on workers per swarm regardless of user configuration.
+const HARD_MAX_WORKERS: u32 = 10;
+/// Internal sentinel update type for FIFO-draining the ACP update pump before finalizing a turn.
+const FLUSH_UPDATE_TYPE: &str = "__claudinal_flush__";
+
+// ---------------------------------------------------------------------------
+// Public IPC Request Structs (`#[serde(rename_all = "camelCase")]`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabCreateSwarmRequest {
+    pub cwd: String,
+    pub title: String,
+    pub goal: String,
+    #[serde(default)]
+    pub claude_session_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+    #[serde(default)]
+    pub max_challenge_rounds: Option<u32>,
+    #[serde(default)]
+    pub settings: Option<CollabRuntimeSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabAddWorkerRequest {
+    pub swarm_id: String,
+    pub name: String,
+    pub role: String,
+    pub provider: String,
+    pub brief: String,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(default)]
+    pub write_allowed: Option<bool>,
+    #[serde(default)]
+    pub allowed_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub permission_policy: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thought_level: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub clear_on_new_task: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSendWorkerRequest {
+    pub swarm_id: String,
+    pub worker_name: String,
+    pub message: String,
+    #[serde(default)]
+    pub challenge: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabPostBoardRequest {
+    pub swarm_id: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to_seq: Option<u64>,
+    #[serde(default)]
+    pub wake_mentions: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabVerifySwarmRequest {
+    pub swarm_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub worker_name: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Broker Internal State
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct BrokerEndpoint {
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenScope {
+    pub role: String,
+    pub swarm_id: Option<String>,
+    pub worker_name: Option<String>,
+    pub cwd: Option<String>,
+    pub runtime_session_id: Option<String>,
+    pub settings: CollabRuntimeSettings,
+}
+
+#[derive(Debug, Clone)]
+struct BoardWakeEvent {
+    swarm_id: String,
+    seq: u64,
+    reason: String,
+}
+
+struct LiveAcpSession {
+    client: Arc<AcpClient>,
+    session_id: String,
+    capabilities: AcpAgentCapabilities,
+    system_prompt_accepted: bool,
+    update_tx: mpsc::UnboundedSender<AcpUpdateEvent>,
+    flush_rx: watch::Receiver<u64>,
+    next_flush_seq: AtomicU64,
+    pump_tasks: StdMutex<Vec<JoinHandle<()>>>,
+}
+
+impl LiveAcpSession {
+    async fn wait_for_updates_flush(&self) {
+        let seq = self.next_flush_seq.fetch_add(1, Ordering::SeqCst);
+        let _ = self.update_tx.send(AcpUpdateEvent::Unknown {
+            session_id: self.session_id.clone(),
+            update_type: FLUSH_UPDATE_TYPE.into(),
+            raw: json!(seq),
+        });
+        let mut rx = self.flush_rx.clone();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|seen| *seen >= seq)).await;
+    }
+
+    fn abort_pumps(&self) {
+        let tasks: Vec<JoinHandle<()>> = self.pump_tasks.lock().unwrap().drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
+    }
+}
+
+struct LiveWorkerHandle {
+    turn_lock: Arc<AsyncMutex<()>>,
+    acp: StdMutex<Option<Arc<LiveAcpSession>>>,
+    native_cancel: StdMutex<Option<watch::Sender<bool>>>,
+    last_seen_board_seq: AtomicU64,
+    peer_wake_count: AtomicU32,
+    posted_during_turn: AtomicU64,
+    external_session_id: StdMutex<Option<String>>,
+    /// Monotonic turn generation counter (prevents cancel/send races between unwinding and queued turns).
+    turn_gen: AtomicU64,
+    cancelled_gen: AtomicU64,
+    closed: AtomicBool,
+    launch: ResolvedProviderLaunch,
+    claude_child_sessions: StdMutex<Vec<String>>,
+}
+
+impl LiveWorkerHandle {
+    fn new(
+        launch: ResolvedProviderLaunch,
+        initial_seq: u64,
+        external_session_id: Option<String>,
+    ) -> Self {
+        Self {
+            turn_lock: Arc::new(AsyncMutex::new(())),
+            acp: StdMutex::new(None),
+            native_cancel: StdMutex::new(None),
+            last_seen_board_seq: AtomicU64::new(initial_seq),
+            peer_wake_count: AtomicU32::new(0),
+            posted_during_turn: AtomicU64::new(0),
+            external_session_id: StdMutex::new(external_session_id),
+            turn_gen: AtomicU64::new(0),
+            cancelled_gen: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            launch,
+            claude_child_sessions: StdMutex::new(Vec::new()),
+        }
+    }
+
+    fn next_turn_gen(&self) -> u64 {
+        self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn mark_cancelled(&self) {
+        let current = self.turn_gen.load(Ordering::SeqCst);
+        self.cancelled_gen.fetch_max(current, Ordering::SeqCst);
+    }
+
+    fn is_turn_cancelled(&self, expected_gen: u64) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self.cancelled_gen.load(Ordering::SeqCst) >= expected_gen
+    }
+
+    fn take_acp(&self) -> Option<Arc<LiveAcpSession>> {
+        self.acp.lock().unwrap().take()
+    }
+
+    fn current_acp(&self) -> Option<Arc<LiveAcpSession>> {
+        self.acp.lock().unwrap().clone()
+    }
+
+    fn set_acp(&self, session: Arc<LiveAcpSession>) {
+        let old = self.acp.lock().unwrap().replace(session);
+        if let Some(old) = old {
+            old.abort_pumps();
+        }
+    }
+
+    fn signal_native_cancel(&self) {
+        if let Some(tx) = self.native_cancel.lock().unwrap().as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn record_claude_session(&self, sid: String) {
+        let mut guard = self.claude_child_sessions.lock().unwrap();
+        if !guard.iter().any(|existing| existing == &sid) {
+            guard.push(sid);
+        }
+    }
+
+    fn cleanup_claude_sessions(&self, cwd: &str) {
+        let sids: Vec<String> = self
+            .claude_child_sessions
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        if sids.is_empty() {
+            return;
+        }
+        let Ok(dirs) = crate::session::reader::project_dirs(cwd) else {
+            return;
+        };
+        for sid in sids {
+            for dir in &dirs {
+                let _ = std::fs::remove_file(dir.join(format!("{sid}.jsonl")));
+                let _ = std::fs::remove_file(dir.join(format!("{sid}.claudinal.json")));
+            }
+        }
+    }
+}
+
+struct BrokerInner {
+    app: StdMutex<Option<AppHandle>>,
+    storage_override: Option<PathBuf>,
+    listener_state: AsyncMutex<Option<BrokerEndpoint>>,
+    listener_shutdown: StdMutex<Option<watch::Sender<bool>>>,
+    tokens: DashMap<String, TokenScope>,
+    swarms: DashMap<String, Arc<AsyncMutex<SwarmSession>>>,
+    swarm_settings: DashMap<String, CollabRuntimeSettings>,
+    last_settings: StdMutex<CollabRuntimeSettings>,
+    live_workers: DashMap<(String, String), Arc<LiveWorkerHandle>>,
+    pending_permissions: DashMap<String, (String, String)>,
+    board_notify: broadcast::Sender<BoardWakeEvent>,
+    event_notify: broadcast::Sender<CollabEvent>,
+}
+
+/// Managed in-app Swarm Host Broker (cheap to clone via `Arc`).
+#[derive(Clone)]
+pub struct CollabBroker {
+    inner: Arc<BrokerInner>,
+}
+
+impl Default for CollabBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CollabBroker {
+    pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    #[cfg(test)]
+    pub fn new_in(storage_root: PathBuf) -> Self {
+        Self::build(Some(storage_root))
+    }
+
+    fn build(storage_override: Option<PathBuf>) -> Self {
+        let (board_notify, _) = broadcast::channel(256);
+        let (event_notify, _) = broadcast::channel(512);
+        Self {
+            inner: Arc::new(BrokerInner {
+                app: StdMutex::new(None),
+                storage_override,
+                listener_state: AsyncMutex::new(None),
+                listener_shutdown: StdMutex::new(None),
+                tokens: DashMap::new(),
+                swarms: DashMap::new(),
+                swarm_settings: DashMap::new(),
+                last_settings: StdMutex::new(CollabRuntimeSettings::default()),
+                live_workers: DashMap::new(),
+                pending_permissions: DashMap::new(),
+                board_notify,
+                event_notify,
+            }),
+        }
+    }
+
+    pub fn init(&self, app: AppHandle) {
+        *self.inner.app.lock().unwrap() = Some(app);
+    }
+
+    #[cfg(test)]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CollabEvent> {
+        self.inner.event_notify.subscribe()
+    }
+
+    fn emit(&self, event: CollabEvent) {
+        let _ = self.inner.event_notify.send(event.clone());
+        let app = self.inner.app.lock().unwrap().clone();
+        if let Some(app) = app {
+            if let Err(err) = app.emit("collab:event", &event) {
+                debug!("failed to emit collab:event: {err}");
+            }
+        }
+    }
+
+    fn notify_board(&self, swarm_id: &str, seq: u64, reason: &str) {
+        let _ = self.inner.board_notify.send(BoardWakeEvent {
+            swarm_id: swarm_id.to_string(),
+            seq,
+            reason: reason.to_string(),
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Storage & Worktree Helpers (respecting `storage_override` in tests)
+    // -----------------------------------------------------------------------
+
+    fn storage_root(&self) -> Result<PathBuf> {
+        match &self.inner.storage_override {
+            Some(root) => Ok(root.clone()),
+            None => v2_storage_root(),
+        }
+    }
+
+    fn swarms_dir(&self) -> Result<PathBuf> {
+        Ok(self.storage_root()?.join("swarms"))
+    }
+
+    fn worktrees_dir(&self) -> Result<PathBuf> {
+        Ok(self.storage_root()?.join("worktrees"))
+    }
+
+    fn runs_dir_for_verify(&self, run_id: &str) -> Result<PathBuf> {
+        let dir = self.storage_root()?.join("runs").join(run_id);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn disk_write_swarm(&self, swarm: &mut SwarmSession) -> Result<()> {
+        write_swarm_in(&self.swarms_dir()?, swarm)
+    }
+
+    fn disk_append_board(&self, swarm_id: &str, message: &BoardMessage) -> Result<()> {
+        append_board_jsonl_in(&self.swarms_dir()?, swarm_id, message)
+    }
+
+    fn disk_read_swarm(&self, swarm_id: &str) -> Result<SwarmSession> {
+        read_swarm_in(&self.swarms_dir()?, swarm_id)
+    }
+
+    fn disk_list_swarms(&self, cwd: Option<&str>) -> Result<Vec<SwarmSession>> {
+        list_swarms_in(&self.swarms_dir()?, cwd)
+    }
+
+    fn disk_delete_swarm(&self, swarm_id: &str) -> Result<bool> {
+        delete_swarm_in(&self.swarms_dir()?, swarm_id)
+    }
+
+    async fn get_or_load_swarm(&self, swarm_id: &str) -> Result<Arc<AsyncMutex<SwarmSession>>> {
+        if let Some(entry) = self.inner.swarms.get(swarm_id) {
+            return Ok(entry.value().clone());
+        }
+        let mut loaded = self.disk_read_swarm(swarm_id)?;
+        // Reconcile any persisted in-flight worker status from before an app restart.
+        for worker in &mut loaded.workers {
+            let key = (swarm_id.to_string(), worker.name.clone());
+            if !self.inner.live_workers.contains_key(&key)
+                && matches!(
+                    worker.status.as_str(),
+                    "starting" | "working" | "waiting_permission"
+                )
+            {
+                worker.status = "idle".into();
+            }
+        }
+        loaded
+            .pending_permissions
+            .retain(|perm| self.inner.pending_permissions.contains_key(&perm.id));
+        let arc = Arc::new(AsyncMutex::new(loaded));
+        let entry = self
+            .inner
+            .swarms
+            .entry(swarm_id.to_string())
+            .or_insert_with(|| arc.clone());
+        Ok(entry.value().clone())
+    }
+
+    fn effective_settings(
+        &self,
+        swarm_id: Option<&str>,
+        override_settings: Option<CollabRuntimeSettings>,
+    ) -> CollabRuntimeSettings {
+        if let Some(settings) = override_settings {
+            return settings;
+        }
+        if let Some(id) = swarm_id {
+            if let Some(entry) = self.inner.swarm_settings.get(id) {
+                return entry.value().clone();
+            }
+        }
+        self.inner.last_settings.lock().unwrap().clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Loopback TCP NDJSON IPC Server & Token Minting
+    // -----------------------------------------------------------------------
+
+    async fn ensure_tcp_server(&self) -> Result<BrokerEndpoint> {
+        let mut guard = self.inner.listener_state.lock().await;
+        if let Some(endpoint) = guard.as_ref() {
+            return Ok(endpoint.clone());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        disable_socket_inheritance(&listener);
+        let addr = listener.local_addr()?;
+        let endpoint = BrokerEndpoint {
+            url: addr.to_string(),
+        };
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        *self.inner.listener_shutdown.lock().unwrap() = Some(shutdown_tx);
+
+        let broker = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((stream, peer)) => {
+                                disable_socket_inheritance(&stream);
+                                if !peer.ip().is_loopback() {
+                                    continue;
+                                }
+                                let broker_conn = broker.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = broker_conn.handle_tcp_connection(stream).await {
+                                        debug!("collab broker TCP connection ended: {err}");
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                error!("collab broker TCP accept failed: {err}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        *guard = Some(endpoint.clone());
+        info!("collab host broker listening on {}", endpoint.url);
+        Ok(endpoint)
+    }
+
+    /// Mint coordinator environment variables for a host Claude session (`spawn_session`).
+    pub async fn coordinator_env(
+        &self,
+        cwd: &str,
+        runtime_session_id: Option<String>,
+        settings: Option<CollabRuntimeSettings>,
+    ) -> Result<HashMap<String, String>> {
+        let endpoint = self.ensure_tcp_server().await?;
+        let effective = settings.unwrap_or_default();
+        *self.inner.last_settings.lock().unwrap() = effective.clone();
+
+        let token = Uuid::new_v4().to_string();
+        self.inner.tokens.insert(
+            token.clone(),
+            TokenScope {
+                role: "coordinator".into(),
+                swarm_id: None,
+                worker_name: None,
+                cwd: Some(cwd.to_string()),
+                runtime_session_id,
+                settings: effective.clone(),
+            },
+        );
+
+        let mut env = HashMap::new();
+        env.insert("CLAUDINAL_COLLAB_ENABLED".into(), "1".into());
+        env.insert("CLAUDINAL_COLLAB_BROKER_URL".into(), endpoint.url);
+        env.insert("CLAUDINAL_COLLAB_BROKER_TOKEN".into(), token);
+        env.insert("CLAUDINAL_COLLAB_ROLE".into(), "coordinator".into());
+        Ok(env)
+    }
+
+    /// Mint a strictly scoped worker token & env for ACP MCP injection (`MaxDepth = 1`).
+    pub async fn mint_worker_env(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        cwd: &str,
+        settings: &CollabRuntimeSettings,
+    ) -> Result<HashMap<String, String>> {
+        let endpoint = self.ensure_tcp_server().await?;
+        let token = Uuid::new_v4().to_string();
+        self.inner.tokens.insert(
+            token.clone(),
+            TokenScope {
+                role: "worker".into(),
+                swarm_id: Some(swarm_id.to_string()),
+                worker_name: Some(worker_name.to_string()),
+                cwd: Some(cwd.to_string()),
+                runtime_session_id: None,
+                settings: settings.clone(),
+            },
+        );
+
+        let mut env = HashMap::new();
+        env.insert("CLAUDINAL_COLLAB_ENABLED".into(), "1".into());
+        env.insert("CLAUDINAL_COLLAB_BROKER_URL".into(), endpoint.url);
+        env.insert("CLAUDINAL_COLLAB_BROKER_TOKEN".into(), token);
+        env.insert("CLAUDINAL_COLLAB_ROLE".into(), "worker".into());
+        env.insert("CLAUDINAL_COLLAB_SWARM_ID".into(), swarm_id.to_string());
+        env.insert(
+            "CLAUDINAL_COLLAB_WORKER_NAME".into(),
+            worker_name.to_string(),
+        );
+        Ok(env)
+    }
+
+    async fn handle_tcp_connection(&self, stream: TcpStream) -> Result<()> {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        loop {
+            let Some(line) = read_bounded_ndjson_line(&mut reader, MAX_BROKER_FRAME_BYTES).await?
+            else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(trimmed) {
+                Ok(frame) => self.dispatch_broker_frame(frame).await,
+                Err(err) => json!({
+                    "ok": false,
+                    "error": format!("invalid broker JSON frame: {err}")
+                }),
+            };
+            let mut bytes = serde_json::to_vec(&response)?;
+            bytes.push(b'\n');
+            write_half.write_all(&bytes).await?;
+            write_half.flush().await?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_broker_frame<'a>(
+        &'a self,
+        frame: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let token = frame
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let Some(scope_ref) = self.inner.tokens.get(token) else {
+                return json!({
+                    "ok": false,
+                    "error": "unauthorized: invalid or expired broker token"
+                });
+            };
+            let scope = scope_ref.value().clone();
+            drop(scope_ref);
+
+            let action = frame
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let arguments = frame.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            // Protocol-level MaxDepth = 1 enforcement: workers can ONLY inspect status/board and post!
+            if scope.role == "worker"
+                && !matches!(
+                    action,
+                    "swarm_status" | "swarm_board_read" | "swarm_board_post"
+                )
+            {
+                return json!({
+                    "ok": false,
+                    "error": format!(
+                        "forbidden: worker token cannot call '{action}' (MaxDepth=1 restricts workers to swarm_status, swarm_board_read, swarm_board_post)"
+                    )
+                });
+            }
+
+            match self.execute_broker_action(&scope, action, arguments).await {
+                Ok(result) => json!({ "ok": true, "result": result }),
+                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            }
+        })
+    }
+
+    pub(super) async fn execute_broker_action(
+        &self,
+        scope: &TokenScope,
+        action: &str,
+        mut arguments: Value,
+    ) -> Result<Value> {
+        match action {
+            "swarm_status" => {
+                if scope.role == "worker" {
+                    let swarm_id = scope
+                        .swarm_id
+                        .as_deref()
+                        .ok_or_else(|| Error::Other("worker token missing swarm_id".into()))?;
+                    let swarm = self.read_swarm(swarm_id).await?;
+                    return Ok(json!({
+                        "role": "worker",
+                        "swarmId": swarm.id,
+                        "workerName": scope.worker_name,
+                        "title": swarm.title,
+                        "goal": swarm.goal,
+                        "status": swarm.status,
+                        "lastSeq": swarm.last_seq,
+                        "workers": summarize_workers(&swarm.workers),
+                        "pendingPermissionsCount": swarm.pending_permissions.len()
+                    }));
+                }
+
+                let cwd = arguments
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| scope.cwd.clone());
+                let swarm_id = arguments
+                    .get("swarmId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let overrides: Vec<ProviderPathOverride> = scope
+                    .settings
+                    .provider_paths
+                    .iter()
+                    .map(|(provider, path)| ProviderPathOverride {
+                        provider: provider.clone(),
+                        path: path.clone(),
+                    })
+                    .collect();
+                let custom = scope.settings.custom_acp_providers.clone();
+                let providers = detect_providers_with_custom(Some(overrides), Some(custom)).await?;
+
+                let swarms = if let Some(id) = swarm_id {
+                    match self.read_swarm(id).await {
+                        Ok(sw) => vec![summarize_swarm(&sw)],
+                        Err(_) => vec![],
+                    }
+                } else {
+                    self.list_swarms(cwd.as_deref())
+                        .await?
+                        .into_iter()
+                        .take(10)
+                        .map(|sw| summarize_swarm(&sw))
+                        .collect()
+                };
+
+                let runtime_session = scope.runtime_session_id.as_deref().map(|rid| {
+                    resolve_runtime_session_id(rid)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| rid.to_string())
+                });
+
+                Ok(json!({
+                    "enabled": true,
+                    "role": "coordinator",
+                    "cwd": cwd,
+                    "runtimeSessionId": runtime_session,
+                    "settings": scope.settings.coordinator_status(),
+                    "providers": providers,
+                    "swarms": swarms
+                }))
+            }
+            "swarm_create" => {
+                if arguments
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    let cwd = scope
+                        .cwd
+                        .clone()
+                        .ok_or_else(|| Error::Other("cwd is required".into()))?;
+                    arguments["cwd"] = json!(cwd);
+                }
+                let mut req: CollabCreateSwarmRequest = serde_json::from_value(arguments)?;
+                if req.claude_session_id.is_none() {
+                    req.claude_session_id = scope.runtime_session_id.as_deref().map(|rid| {
+                        resolve_runtime_session_id(rid)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| rid.to_string())
+                    });
+                }
+                req.settings = Some(scope.settings.clone());
+                let swarm = self.create_swarm(req).await?;
+                Ok(serde_json::to_value(swarm)?)
+            }
+            "swarm_add_worker" => {
+                let req: CollabAddWorkerRequest = serde_json::from_value(arguments)?;
+                let swarm = self.add_worker(req, Some(scope.settings.clone())).await?;
+                Ok(summarize_swarm(&swarm))
+            }
+            "swarm_send" => {
+                let req: CollabSendWorkerRequest = serde_json::from_value(arguments)?;
+                let swarm = self.send_to_worker(req).await?;
+                Ok(summarize_swarm(&swarm))
+            }
+            "swarm_board_post" => {
+                let mut req: CollabPostBoardRequest = serde_json::from_value(arguments)?;
+                if scope.role == "worker" {
+                    let expected_swarm = scope
+                        .swarm_id
+                        .as_deref()
+                        .ok_or_else(|| Error::Other("worker token missing swarm_id".into()))?;
+                    if req.swarm_id.trim().is_empty() {
+                        req.swarm_id = expected_swarm.to_string();
+                    } else if req.swarm_id != expected_swarm {
+                        return Err(Error::Other(
+                            "forbidden: worker cannot post to another swarm's board".into(),
+                        ));
+                    }
+                    let worker_name = scope
+                        .worker_name
+                        .clone()
+                        .ok_or_else(|| Error::Other("worker token missing worker_name".into()))?;
+                    req.author = Some(worker_name.clone());
+
+                    if let Some(handle) = self
+                        .inner
+                        .live_workers
+                        .get(&(expected_swarm.to_string(), worker_name))
+                    {
+                        handle.posted_during_turn.fetch_add(1, Ordering::SeqCst);
+                    }
+                } else if req
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    req.author = Some("coordinator".into());
+                }
+                let msg = self.post_board(req).await?;
+                Ok(serde_json::to_value(msg)?)
+            }
+            "swarm_board_read" => {
+                let swarm_id = if scope.role == "worker" {
+                    let expected = scope
+                        .swarm_id
+                        .as_deref()
+                        .ok_or_else(|| Error::Other("worker token missing swarm_id".into()))?;
+                    if let Some(requested) = arguments
+                        .get("swarmId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if requested != expected {
+                            return Err(Error::Other(
+                                "forbidden: worker cannot read another swarm's board".into(),
+                            ));
+                        }
+                    }
+                    expected.to_string()
+                } else {
+                    arguments
+                        .get("swarmId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| Error::Other("swarmId is required".into()))?
+                        .to_string()
+                };
+                let since_seq = arguments
+                    .get("sinceSeq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                let swarm = self.read_swarm(&swarm_id).await?;
+                let messages: Vec<BoardMessage> = swarm
+                    .board
+                    .iter()
+                    .filter(|m| m.seq > since_seq)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                Ok(json!({
+                    "swarmId": swarm.id,
+                    "lastSeq": swarm.last_seq,
+                    "messages": messages,
+                    "workersSummary": summarize_workers(&swarm.workers),
+                    "pendingPermissions": swarm.pending_permissions
+                }))
+            }
+            "swarm_wait" => {
+                let swarm_id = arguments
+                    .get("swarmId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Other("swarmId is required".into()))?;
+                let since_seq = arguments
+                    .get("sinceSeq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let timeout_secs = arguments
+                    .get("timeoutSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30);
+                self.wait_for_board(swarm_id, since_seq, timeout_secs).await
+            }
+            "swarm_control_worker" => {
+                let swarm_id = arguments
+                    .get("swarmId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Other("swarmId is required".into()))?;
+                let worker_name = arguments
+                    .get("workerName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Other("workerName is required".into()))?;
+                let ctrl_action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let swarm = match ctrl_action {
+                    "cancel" => self.cancel_worker(swarm_id, worker_name).await?,
+                    "close" => {
+                        let cleanup = arguments
+                            .get("cleanupWorktree")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        self.close_worker(swarm_id, worker_name, cleanup).await?
+                    }
+                    "set_config" => {
+                        let config_id = arguments
+                            .get("configId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                Error::Other("configId is required for set_config".into())
+                            })?;
+                        let value =
+                            arguments
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    Error::Other("value is required for set_config".into())
+                                })?;
+                        self.set_worker_config(swarm_id, worker_name, config_id, value)
+                            .await?
+                    }
+                    other => {
+                        return Err(Error::Other(format!(
+                            "invalid swarm_control_worker action: '{other}'; expected cancel, close, or set_config"
+                        )));
+                    }
+                };
+                Ok(summarize_swarm(&swarm))
+            }
+            "swarm_verify" => {
+                let req: CollabVerifySwarmRequest = serde_json::from_value(arguments)?;
+                let swarm = self.verify_swarm(req).await?;
+                Ok(summarize_swarm(&swarm))
+            }
+            other => Err(Error::Other(format!("unknown broker action: {other}"))),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Core Swarm Operations (used by BOTH Tauri commands and MCP TCP broker)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_swarms(&self, cwd: Option<&str>) -> Result<Vec<SwarmSession>> {
+        let mut by_id: HashMap<String, SwarmSession> = HashMap::new();
+        for mut swarm in self.disk_list_swarms(cwd)? {
+            for worker in &mut swarm.workers {
+                let key = (swarm.id.clone(), worker.name.clone());
+                if !self.inner.live_workers.contains_key(&key)
+                    && matches!(
+                        worker.status.as_str(),
+                        "starting" | "working" | "waiting_permission"
+                    )
+                {
+                    worker.status = "idle".into();
+                }
+            }
+            swarm
+                .pending_permissions
+                .retain(|p| self.inner.pending_permissions.contains_key(&p.id));
+            by_id.insert(swarm.id.clone(), swarm);
+        }
+
+        let target_cwd = cwd.map(normalize_cwd_for_match);
+        let mem_arcs: Vec<Arc<AsyncMutex<SwarmSession>>> = self
+            .inner
+            .swarms
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        for arc in mem_arcs {
+            let guard = arc.lock().await;
+            if let Some(target) = target_cwd.as_deref() {
+                if normalize_cwd_for_match(&guard.cwd) != target {
+                    continue;
+                }
+            }
+            by_id.insert(guard.id.clone(), guard.clone());
+        }
+
+        let mut out: Vec<SwarmSession> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    pub async fn read_swarm(&self, swarm_id: &str) -> Result<SwarmSession> {
+        let arc = self.get_or_load_swarm(swarm_id).await?;
+        let guard = arc.lock().await;
+        Ok(guard.clone())
+    }
+
+    pub async fn create_swarm(&self, req: CollabCreateSwarmRequest) -> Result<SwarmSession> {
+        if !Path::new(&req.cwd).is_dir() {
+            return Err(Error::Other(format!("cwd not a directory: {}", req.cwd)));
+        }
+        let raw_title = req.title.trim();
+        let raw_goal = req.goal.trim();
+        if raw_title.is_empty() && raw_goal.is_empty() {
+            return Err(Error::Other("swarm title or goal is required".into()));
+        }
+        let title = if raw_title.is_empty() {
+            raw_goal.chars().take(60).collect::<String>()
+        } else {
+            raw_title.to_string()
+        };
+        let goal = if raw_goal.is_empty() {
+            title.clone()
+        } else {
+            raw_goal.to_string()
+        };
+
+        let settings = self.effective_settings(None, req.settings);
+        *self.inner.last_settings.lock().unwrap() = settings.clone();
+
+        let max_workers = req
+            .max_workers
+            .unwrap_or(settings.max_workers)
+            .clamp(1, HARD_MAX_WORKERS);
+        let max_challenge_rounds = req
+            .max_challenge_rounds
+            .unwrap_or(settings.max_challenge_rounds)
+            .clamp(1, 5);
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("swarm")
+            .to_string();
+        let claude_session_id = req.claude_session_id.map(|sid| {
+            resolve_runtime_session_id(&sid)
+                .ok()
+                .flatten()
+                .unwrap_or(sid)
+        });
+
+        let now = now_rfc3339();
+        let swarm_id = format!("swarm-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let mut swarm = SwarmSession {
+            id: swarm_id.clone(),
+            title,
+            goal,
+            cwd: req.cwd,
+            claude_session_id,
+            mode,
+            status: "active".into(),
+            max_workers,
+            max_challenge_rounds,
+            created_at: now.clone(),
+            updated_at: now,
+            last_seq: 0,
+            workers: Vec::new(),
+            board: Vec::new(),
+            verifications: Vec::new(),
+            pending_permissions: Vec::new(),
+        };
+
+        self.disk_write_swarm(&mut swarm)?;
+        self.inner.swarm_settings.insert(swarm_id.clone(), settings);
+        self.inner
+            .swarms
+            .insert(swarm_id.clone(), Arc::new(AsyncMutex::new(swarm.clone())));
+
+        self.emit(CollabEvent::SwarmUpdated {
+            swarm_id: swarm_id.clone(),
+            swarm: swarm.clone(),
+        });
+        self.notify_board(&swarm_id, 0, "swarm");
+        Ok(swarm)
+    }
+
+    pub async fn add_worker(
+        &self,
+        req: CollabAddWorkerRequest,
+        settings_override: Option<CollabRuntimeSettings>,
+    ) -> Result<SwarmSession> {
+        let worker_name = normalize_worker_name(&req.name)?;
+        let brief = req.brief.trim().to_string();
+        if brief.is_empty() {
+            return Err(Error::Other("worker brief is required".into()));
+        }
+        let role = if req.role.trim().is_empty() {
+            worker_name.clone()
+        } else {
+            req.role.trim().to_string()
+        };
+        let provider_id = req.provider.trim().to_string();
+        if provider_id.is_empty() {
+            return Err(Error::Other("worker provider is required".into()));
+        }
+        if provider_id.eq_ignore_ascii_case("gemini") {
+            return Err(Error::Other(
+                "Gemini CLI 个人 OAuth 模式已弃用，请改用内置 Antigravity (ACP) 或在设置中添加自定义 ACP（gemini --acp，需 API Key / Vertex）".into(),
+            ));
+        }
+
+        let settings = self.effective_settings(Some(&req.swarm_id), settings_override);
+        settings.require_enabled_provider(&provider_id)?;
+        let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
+
+        // Pre-validate swarm capacity, duplicate name, and fetch swarm cwd before expensive I/O.
+        let (swarm_cwd, max_workers) = {
+            let guard = swarm_arc.lock().await;
+            if guard.workers.iter().any(|w| w.name == worker_name) {
+                return Err(Error::Other(format!(
+                    "worker '{worker_name}' already exists in swarm {}",
+                    req.swarm_id
+                )));
+            }
+            let cap = guard.max_workers.clamp(1, HARD_MAX_WORKERS) as usize;
+            if guard.workers.len() >= cap {
+                return Err(Error::Other(format!(
+                    "swarm {} reached max workers limit ({cap})",
+                    req.swarm_id
+                )));
+            }
+            (guard.cwd.clone(), cap)
+        };
+
+        // Resolve provider binary & protocol.
+        let mut overrides = provider_path_overrides_from_env();
+        for (k, v) in &settings.provider_paths {
+            if !v.trim().is_empty() {
+                overrides.insert(k.clone(), PathBuf::from(v));
+            }
+        }
+        let launch =
+            resolve_provider_launch(&provider_id, &overrides, &settings.custom_acp_providers)
+                .await?;
+
+        let workspace_mode = req
+            .workspace_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&settings.default_workspace_mode)
+            .to_string();
+        if workspace_mode != "inherit" && workspace_mode != "worktree" {
+            return Err(Error::Other(format!(
+                "invalid workspaceMode '{workspace_mode}'; expected inherit or worktree"
+            )));
+        }
+
+        let write_allowed = req.write_allowed.unwrap_or(settings.allow_writes);
+        let permission_policy = req
+            .permission_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&settings.default_permission_policy)
+            .to_string();
+        let clear_on_new_task = req.clear_on_new_task.unwrap_or(false);
+
+        let raw_allowed_paths = req
+            .allowed_paths
+            .unwrap_or_else(|| settings.default_allowed_paths.clone());
+
+        // Create optional isolated Git worktree off the async executor thread.
+        let created_worktree: Option<WorkerWorktree> = if workspace_mode == "worktree" {
+            let wt_root = self.worktrees_dir()?;
+            let repo_cwd = PathBuf::from(&swarm_cwd);
+            let sw_id = req.swarm_id.clone();
+            let w_name = worker_name.clone();
+            let wt = tokio::task::spawn_blocking(move || {
+                create_worker_worktree_in(&wt_root, &repo_cwd, &sw_id, &w_name)
+            })
+            .await
+            .map_err(|err| Error::Other(format!("worktree task failed: {err}")))??;
+            Some(wt)
+        } else {
+            None
+        };
+
+        let worker_cwd = created_worktree
+            .as_ref()
+            .map(|wt| wt.path.display().to_string())
+            .unwrap_or_else(|| swarm_cwd.clone());
+        let worktree_branch = created_worktree.as_ref().map(|wt| wt.branch.clone());
+        let abort_add = |reason: Error| {
+            let Some(wt) = &created_worktree else {
+                return reason;
+            };
+            let removed = self.worktrees_dir().and_then(|root| {
+                remove_worker_worktree_in(&root, &wt.repo_root, &wt.path, Some(&wt.branch), false)
+            });
+            match removed {
+                Ok(true) => reason,
+                Ok(false) => Error::Other(format!("{reason}；已保留工作树 {}", wt.path.display())),
+                Err(err) => Error::Other(format!(
+                    "{reason}；清理工作树 {} 失败：{err}",
+                    wt.path.display()
+                )),
+            }
+        };
+
+        let allowed_paths = if raw_allowed_paths.is_empty() {
+            if write_allowed {
+                vec![".".to_string()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            normalize_allowed_paths(&worker_cwd, &raw_allowed_paths).map_err(&abort_add)?
+        };
+
+        let now = now_rfc3339();
+        let worker = SwarmWorker {
+            id: Uuid::new_v4().to_string(),
+            name: worker_name.clone(),
+            role,
+            provider: provider_id,
+            protocol: launch.protocol.clone(),
+            model: req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            thought_level: req
+                .thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            mode: req
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            workspace_mode,
+            cwd: worker_cwd.clone(),
+            worktree_branch: worktree_branch.clone(),
+            write_allowed,
+            allowed_paths,
+            permission_policy,
+            permission_caveat: launch.permission_caveat.clone(),
+            clear_on_new_task,
+            status: "starting".into(),
+            external_session_id: None,
+            config_options: Vec::new(),
+            entries: Vec::new(),
+            changed_files: Vec::new(),
+            change_notice: None,
+            challenge_round: 0,
+            usage: None,
+            last_summary: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let (snapshot, board_msg) = {
+            let mut guard = swarm_arc.lock().await;
+            if guard.workers.iter().any(|w| w.name == worker_name) {
+                return Err(abort_add(Error::Other(format!(
+                    "worker '{worker_name}' already exists in swarm {}",
+                    req.swarm_id
+                ))));
+            }
+            if guard.workers.len() >= max_workers {
+                return Err(abort_add(Error::Other(format!(
+                    "swarm {} reached max workers limit ({max_workers})",
+                    req.swarm_id
+                ))));
+            }
+
+            guard.workers.push(worker.clone());
+            guard.last_seq += 1;
+            let text = if brief.starts_with(&format!("@{worker_name}")) {
+                brief.clone()
+            } else {
+                format!("@{worker_name} {brief}")
+            };
+            let msg = BoardMessage {
+                seq: guard.last_seq,
+                id: Uuid::new_v4().to_string(),
+                swarm_id: req.swarm_id.clone(),
+                author: "coordinator".into(),
+                author_provider: Some("claude".into()),
+                mentions: parse_board_mentions(&text),
+                tags: parse_board_tags(&text),
+                text,
+                reply_to_seq: None,
+                created_at: now_rfc3339(),
+            };
+            guard.board.push(msg.clone());
+            self.disk_append_board(&req.swarm_id, &msg)?;
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), msg)
+        };
+
+        let handle = Arc::new(LiveWorkerHandle::new(launch, board_msg.seq, None));
+        self.inner
+            .live_workers
+            .insert((req.swarm_id.clone(), worker_name.clone()), handle.clone());
+
+        self.emit(CollabEvent::SwarmUpdated {
+            swarm_id: req.swarm_id.clone(),
+            swarm: snapshot.clone(),
+        });
+        self.emit(CollabEvent::BoardMessage {
+            swarm_id: req.swarm_id.clone(),
+            message: board_msg.clone(),
+        });
+        self.notify_board(&req.swarm_id, board_msg.seq, "board");
+
+        self.inner
+            .swarm_settings
+            .insert(req.swarm_id.clone(), settings.clone());
+
+        // Spawn the initial worker turn.
+        let turn_gen = handle.next_turn_gen();
+        let broker = self.clone();
+        let sw_id = req.swarm_id.clone();
+        let w_name = worker_name.clone();
+        tokio::spawn(async move {
+            broker
+                .execute_worker_turn(sw_id, w_name, handle, brief, true, turn_gen, settings)
+                .await;
+        });
+
+        Ok(snapshot)
+    }
+
+    pub async fn send_to_worker(&self, req: CollabSendWorkerRequest) -> Result<SwarmSession> {
+        let worker_name = normalize_worker_name(&req.worker_name)?;
+        let message = req.message.trim().to_string();
+        if message.is_empty() {
+            return Err(Error::Other("message is required".into()));
+        }
+
+        let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
+        let is_challenge = req.challenge.unwrap_or(false)
+            || parse_board_tags(&message)
+                .iter()
+                .any(|tag| tag == "CHALLENGE");
+
+        let (snapshot, board_msg, worker_provider, worker_ext_sid) = {
+            let mut guard = swarm_arc.lock().await;
+            let max_rounds = guard.max_challenge_rounds;
+            let worker = guard
+                .workers
+                .iter_mut()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {}",
+                        req.swarm_id
+                    ))
+                })?;
+            if worker.status == "closed" {
+                return Err(Error::Other(format!(
+                    "worker '{worker_name}' is closed and cannot accept new messages"
+                )));
+            }
+            if is_challenge {
+                if worker.challenge_round >= max_rounds {
+                    return Err(Error::Other(format!(
+                        "worker '{worker_name}' 已达到最大质询轮次上限（{}/{max_rounds}），触发熔断保护",
+                        worker.challenge_round
+                    )));
+                }
+                worker.challenge_round += 1;
+            }
+            worker.updated_at = now_rfc3339();
+            let provider = worker.provider.clone();
+            let ext_sid = worker.external_session_id.clone();
+
+            guard.last_seq += 1;
+            let mut text = if message.starts_with(&format!("@{worker_name}")) {
+                message.clone()
+            } else {
+                format!("@{worker_name} {message}")
+            };
+            if req.challenge == Some(true)
+                && !parse_board_tags(&text).iter().any(|t| t == "CHALLENGE")
+            {
+                text = format!("@{worker_name} [CHALLENGE] {message}");
+            }
+            let msg = BoardMessage {
+                seq: guard.last_seq,
+                id: Uuid::new_v4().to_string(),
+                swarm_id: req.swarm_id.clone(),
+                author: "coordinator".into(),
+                author_provider: Some("claude".into()),
+                mentions: parse_board_mentions(&text),
+                tags: parse_board_tags(&text),
+                text,
+                reply_to_seq: None,
+                created_at: now_rfc3339(),
+            };
+            guard.board.push(msg.clone());
+            self.disk_append_board(&req.swarm_id, &msg)?;
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), msg, provider, ext_sid)
+        };
+
+        self.emit(CollabEvent::BoardMessage {
+            swarm_id: req.swarm_id.clone(),
+            message: board_msg.clone(),
+        });
+        self.emit(CollabEvent::SwarmUpdated {
+            swarm_id: req.swarm_id.clone(),
+            swarm: snapshot.clone(),
+        });
+        self.notify_board(&req.swarm_id, board_msg.seq, "board");
+
+        let settings = self.effective_settings(Some(&req.swarm_id), None);
+        let handle = self
+            .ensure_live_worker_handle(
+                &req.swarm_id,
+                &worker_name,
+                &worker_provider,
+                board_msg.seq,
+                worker_ext_sid,
+                &settings,
+            )
+            .await?;
+
+        let turn_gen = handle.next_turn_gen();
+        handle.peer_wake_count.store(0, Ordering::SeqCst);
+        handle
+            .last_seen_board_seq
+            .store(board_msg.seq, Ordering::SeqCst);
+
+        let broker = self.clone();
+        let sw_id = req.swarm_id.clone();
+        let w_name = worker_name.clone();
+        tokio::spawn(async move {
+            broker
+                .execute_worker_turn(sw_id, w_name, handle, message, false, turn_gen, settings)
+                .await;
+        });
+
+        Ok(snapshot)
+    }
+
+    pub async fn post_board(&self, req: CollabPostBoardRequest) -> Result<BoardMessage> {
+        let text = req.text.trim().to_string();
+        if text.is_empty() {
+            return Err(Error::Other("board message text cannot be empty".into()));
+        }
+        let author = req
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user")
+            .to_string();
+
+        let mentions = parse_board_mentions(&text);
+        let tags = parse_board_tags(&text);
+        let wake_mentions = req.wake_mentions.unwrap_or(true);
+
+        let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
+        let (msg, wake_targets, max_challenge_rounds) = {
+            let mut guard = swarm_arc.lock().await;
+            let author_provider = if author == "coordinator" {
+                Some("claude".to_string())
+            } else {
+                guard
+                    .workers
+                    .iter()
+                    .find(|w| w.name == author)
+                    .map(|w| w.provider.clone())
+            };
+
+            guard.last_seq += 1;
+            let msg = BoardMessage {
+                seq: guard.last_seq,
+                id: Uuid::new_v4().to_string(),
+                swarm_id: req.swarm_id.clone(),
+                author: author.clone(),
+                author_provider,
+                mentions: mentions.clone(),
+                tags: tags.clone(),
+                text: text.clone(),
+                reply_to_seq: req.reply_to_seq,
+                created_at: now_rfc3339(),
+            };
+            guard.board.push(msg.clone());
+            self.disk_append_board(&req.swarm_id, &msg)?;
+            self.disk_write_swarm(&mut guard)?;
+
+            let targets: Vec<(String, String, Option<String>)> =
+                if wake_mentions && !mentions.is_empty() {
+                    let wake_all = mentions.iter().any(|m| m == "all");
+                    guard
+                        .workers
+                        .iter()
+                        .filter(|w| {
+                            w.name != author
+                                && !matches!(
+                                    w.status.as_str(),
+                                    "closed" | "auth_required" | "waiting_permission"
+                                )
+                                && (wake_all || mentions.iter().any(|m| m == &w.name))
+                        })
+                        .map(|w| {
+                            (
+                                w.name.clone(),
+                                w.provider.clone(),
+                                w.external_session_id.clone(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            (msg, targets, guard.max_challenge_rounds)
+        };
+
+        self.emit(CollabEvent::BoardMessage {
+            swarm_id: req.swarm_id.clone(),
+            message: msg.clone(),
+        });
+        self.notify_board(&req.swarm_id, msg.seq, "board");
+
+        if !wake_targets.is_empty() {
+            let is_peer_post = !matches!(author.as_str(), "coordinator" | "user" | "human");
+            let settings = self.effective_settings(Some(&req.swarm_id), None);
+
+            for (target_name, target_provider, target_ext_sid) in wake_targets {
+                let handle = match self
+                    .ensure_live_worker_handle(
+                        &req.swarm_id,
+                        &target_name,
+                        &target_provider,
+                        msg.seq.saturating_sub(1),
+                        target_ext_sid,
+                        &settings,
+                    )
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        warn!("failed to prepare wake handle for @{target_name}: {err}");
+                        continue;
+                    }
+                };
+
+                // Only wake idle / cancelled workers BEFORE touching peer_wake_count so
+                // currently working workers never burn their max_challenge_rounds budget!
+                let should_wake = {
+                    let guard = swarm_arc.lock().await;
+                    guard
+                        .workers
+                        .iter()
+                        .find(|w| w.name == target_name)
+                        .is_some_and(|w| matches!(w.status.as_str(), "idle" | "cancelled"))
+                };
+                if !should_wake {
+                    continue;
+                }
+
+                if is_peer_post {
+                    let prev_wakes = handle.peer_wake_count.load(Ordering::SeqCst);
+                    if prev_wakes >= max_challenge_rounds {
+                        info!(
+                            swarm = %req.swarm_id,
+                            worker = %target_name,
+                            rounds = prev_wakes,
+                            "skipping peer @mention wake: reached max_challenge_rounds circuit breaker"
+                        );
+                        continue;
+                    }
+                    handle.peer_wake_count.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    handle.peer_wake_count.store(0, Ordering::SeqCst);
+                }
+
+                let unread_prompt = self
+                    .build_unread_board_prompt(&req.swarm_id, &target_name, &handle, msg.seq)
+                    .await;
+                let turn_gen = handle.next_turn_gen();
+                handle.last_seen_board_seq.store(msg.seq, Ordering::SeqCst);
+
+                let broker = self.clone();
+                let sw_id = req.swarm_id.clone();
+                let settings_clone = settings.clone();
+                tokio::spawn(async move {
+                    broker
+                        .execute_worker_turn(
+                            sw_id,
+                            target_name,
+                            handle,
+                            unread_prompt,
+                            false,
+                            turn_gen,
+                            settings_clone,
+                        )
+                        .await;
+                });
+            }
+        }
+
+        Ok(msg)
+    }
+
+    pub fn wait_for_board<'a>(
+        &'a self,
+        swarm_id: &'a str,
+        since_seq: u64,
+        timeout_secs: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(async move {
+            // Subscribe BEFORE inspecting state to avoid missing an event between check and await.
+            let mut rx = self.inner.board_notify.subscribe();
+            let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
+
+            let check_ready = |swarm: &SwarmSession| -> bool {
+                swarm.last_seq > since_seq
+                    || !swarm.pending_permissions.is_empty()
+                    || swarm.workers.iter().any(|w| w.status == "auth_required")
+            };
+
+            {
+                let guard = swarm_arc.lock().await;
+                if check_ready(&guard) {
+                    return Ok(build_wait_payload(&guard, since_seq, false));
+                }
+            }
+
+            let deadline = Duration::from_secs(timeout_secs.clamp(1, 120));
+            let wait_result = tokio::time::timeout(deadline, async {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) if ev.swarm_id == swarm_id => {
+                            if ev.seq > since_seq
+                                || matches!(
+                                    ev.reason.as_str(),
+                                    "worker" | "permission" | "auth" | "verification"
+                                )
+                            {
+                                let guard = swarm_arc.lock().await;
+                                if check_ready(&guard) || ev.reason == "worker" {
+                                    return build_wait_payload(&guard, since_seq, false);
+                                }
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let guard = swarm_arc.lock().await;
+                            if check_ready(&guard) {
+                                return build_wait_payload(&guard, since_seq, false);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            let guard = swarm_arc.lock().await;
+                            return build_wait_payload(&guard, since_seq, true);
+                        }
+                    }
+                }
+            })
+            .await;
+
+            match wait_result {
+                Ok(payload) => Ok(payload),
+                Err(_) => {
+                    let guard = swarm_arc.lock().await;
+                    Ok(build_wait_payload(&guard, since_seq, true))
+                }
+            }
+        })
+    }
+
+    pub async fn cancel_worker(&self, swarm_id: &str, worker_name: &str) -> Result<SwarmSession> {
+        let worker_name = normalize_worker_name(worker_name)?;
+        let key = (swarm_id.to_string(), worker_name.clone());
+
+        if let Some(handle_ref) = self.inner.live_workers.get(&key) {
+            let handle = handle_ref.value().clone();
+            drop(handle_ref);
+            handle.mark_cancelled();
+            if let Some(acp) = handle.current_acp() {
+                // `session_cancel` immediately answers all in-flight permission requests
+                // with `cancelled` BEFORE emitting `session/cancel` to prevent deadlocks!
+                let _ = acp.client.session_cancel(&acp.session_id);
+            }
+            handle.signal_native_cancel();
+        }
+
+        let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
+        let (snapshot, updated_worker, removed_perms) = {
+            let mut guard = swarm_arc.lock().await;
+            let mut removed = Vec::new();
+            guard.pending_permissions.retain(|perm| {
+                if perm.worker_name == worker_name {
+                    removed.push(perm.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for req_id in &removed {
+                self.inner.pending_permissions.remove(req_id);
+            }
+
+            let worker = guard
+                .workers
+                .iter_mut()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {swarm_id}"
+                    ))
+                })?;
+            if worker.status != "closed" {
+                worker.status = "cancelled".into();
+                worker.updated_at = now_rfc3339();
+            }
+            let w_clone = worker.clone();
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), w_clone, removed)
+        };
+
+        for request_id in removed_perms {
+            self.emit(CollabEvent::PermissionResolved {
+                swarm_id: swarm_id.to_string(),
+                request_id,
+            });
+        }
+        self.emit(CollabEvent::WorkerUpdated {
+            swarm_id: swarm_id.to_string(),
+            worker: updated_worker,
+        });
+        self.notify_board(swarm_id, snapshot.last_seq, "worker");
+        Ok(snapshot)
+    }
+
+    pub async fn close_worker(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        cleanup_worktree: bool,
+    ) -> Result<SwarmSession> {
+        let worker_name = normalize_worker_name(worker_name)?;
+        let key = (swarm_id.to_string(), worker_name.clone());
+
+        let live_handle = self.inner.live_workers.remove(&key).map(|(_, h)| h);
+        let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
+
+        let (repo_cwd, worker_cwd, workspace_mode, worktree_branch) = {
+            let guard = swarm_arc.lock().await;
+            let worker = guard
+                .workers
+                .iter()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {swarm_id}"
+                    ))
+                })?;
+            (
+                guard.cwd.clone(),
+                worker.cwd.clone(),
+                worker.workspace_mode.clone(),
+                worker.worktree_branch.clone(),
+            )
+        };
+
+        if let Some(handle) = live_handle {
+            teardown_worker_handle(handle, &worker_cwd).await;
+        }
+
+        // Revoke any worker tokens belonging to this closed worker.
+        self.inner.tokens.retain(|_, scope| {
+            !(scope.role == "worker"
+                && scope.swarm_id.as_deref() == Some(swarm_id)
+                && scope.worker_name.as_deref() == Some(worker_name.as_str()))
+        });
+
+        let cleanup = if cleanup_worktree && workspace_mode == "worktree" {
+            let root = self.worktrees_dir()?;
+            tokio::task::spawn_blocking(move || {
+                remove_worker_worktree_in(
+                    &root,
+                    Path::new(&repo_cwd),
+                    Path::new(&worker_cwd),
+                    worktree_branch.as_deref(),
+                    false,
+                )
+            })
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?
+        } else {
+            Ok(false)
+        };
+
+        let (snapshot, updated_worker, removed_perms) = {
+            let mut guard = swarm_arc.lock().await;
+            let mut removed = Vec::new();
+            guard.pending_permissions.retain(|perm| {
+                if perm.worker_name == worker_name {
+                    removed.push(perm.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for req_id in &removed {
+                self.inner.pending_permissions.remove(req_id);
+            }
+
+            let worker = guard
+                .workers
+                .iter_mut()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {swarm_id}"
+                    ))
+                })?;
+            worker.status = "closed".into();
+            if matches!(cleanup, Ok(true)) {
+                worker.worktree_branch = None;
+            }
+            worker.updated_at = now_rfc3339();
+            let w_clone = worker.clone();
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), w_clone, removed)
+        };
+
+        for request_id in removed_perms {
+            self.emit(CollabEvent::PermissionResolved {
+                swarm_id: swarm_id.to_string(),
+                request_id,
+            });
+        }
+        self.emit(CollabEvent::WorkerUpdated {
+            swarm_id: swarm_id.to_string(),
+            worker: updated_worker,
+        });
+        self.notify_board(swarm_id, snapshot.last_seq, "worker");
+        cleanup?;
+        Ok(snapshot)
+    }
+
+    pub async fn set_worker_config(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<SwarmSession> {
+        let worker_name = normalize_worker_name(worker_name)?;
+        let config_id = config_id.trim();
+        if config_id.is_empty() {
+            return Err(Error::Other("configId is required".into()));
+        }
+
+        let key = (swarm_id.to_string(), worker_name.clone());
+        let acp_session = self
+            .inner
+            .live_workers
+            .get(&key)
+            .and_then(|h| h.current_acp());
+
+        let returned_options = if let Some(acp) = acp_session {
+            Some(
+                acp.client
+                    .session_set_config_option(&acp.session_id, config_id, value)
+                    .await
+                    .map_err(Error::from)?,
+            )
+        } else {
+            None
+        };
+
+        let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
+        let (snapshot, updated_worker) = {
+            let mut guard = swarm_arc.lock().await;
+            let worker = guard
+                .workers
+                .iter_mut()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {swarm_id}"
+                    ))
+                })?;
+
+            if let Some(opts) = returned_options {
+                if !opts.is_empty() {
+                    worker.config_options = opts;
+                }
+            }
+            if let Some(opt) = worker.config_options.iter_mut().find(|o| o.id == config_id) {
+                opt.current_value = value.to_string();
+            }
+            apply_config_field_to_worker(worker, config_id, value);
+            worker.updated_at = now_rfc3339();
+            let w_clone = worker.clone();
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), w_clone)
+        };
+
+        self.emit(CollabEvent::WorkerUpdated {
+            swarm_id: swarm_id.to_string(),
+            worker: updated_worker,
+        });
+        Ok(snapshot)
+    }
+
+    pub async fn resolve_permission(
+        &self,
+        swarm_id: &str,
+        request_id: &str,
+        option_id: Option<&str>,
+        cancelled: bool,
+    ) -> Result<SwarmSession> {
+        let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
+
+        // Validate swarm ownership BEFORE removing the pending permission entry.
+        let mapped_entry = self
+            .inner
+            .pending_permissions
+            .get(request_id)
+            .map(|r| r.value().clone());
+        let worker_name = if let Some((mapped_swarm, w_name)) = mapped_entry {
+            if mapped_swarm != swarm_id {
+                return Err(Error::Other(format!(
+                    "permission request {request_id} belongs to swarm {mapped_swarm}, not {swarm_id}"
+                )));
+            }
+            self.inner.pending_permissions.remove(request_id);
+            w_name
+        } else {
+            let guard = swarm_arc.lock().await;
+            guard
+                .pending_permissions
+                .iter()
+                .find(|p| p.id == request_id)
+                .map(|p| p.worker_name.clone())
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "permission request not found or already resolved: {request_id}"
+                    ))
+                })?
+        };
+
+        let key = (swarm_id.to_string(), worker_name.clone());
+        let acp = self
+            .inner
+            .live_workers
+            .get(&key)
+            .and_then(|h| h.current_acp());
+
+        let Some(acp) = acp else {
+            // Clear stale pending permission from swarm state so UI doesn't remain stuck.
+            let (updated_worker, last_seq) = {
+                let mut guard = swarm_arc.lock().await;
+                guard.pending_permissions.retain(|p| p.id != request_id);
+                let still_waiting = guard
+                    .pending_permissions
+                    .iter()
+                    .any(|p| p.worker_name == worker_name);
+                let mut w_clone = None;
+                if let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) {
+                    if !still_waiting && worker.status == "waiting_permission" {
+                        worker.status = "idle".into();
+                        worker.updated_at = now_rfc3339();
+                    }
+                    w_clone = Some(worker.clone());
+                }
+                let _ = self.disk_write_swarm(&mut guard);
+                (w_clone, guard.last_seq)
+            };
+            self.emit(CollabEvent::PermissionResolved {
+                swarm_id: swarm_id.to_string(),
+                request_id: request_id.to_string(),
+            });
+            if let Some(worker) = updated_worker {
+                self.emit(CollabEvent::WorkerUpdated {
+                    swarm_id: swarm_id.to_string(),
+                    worker,
+                });
+            }
+            self.notify_board(swarm_id, last_seq, "permission");
+            return Err(Error::Other(format!(
+                "worker '{worker_name}' is no longer running an active ACP session"
+            )));
+        };
+
+        acp.client
+            .respond_permission(request_id, option_id, cancelled)
+            .map_err(Error::from)?;
+
+        let (snapshot, updated_worker) = {
+            let mut guard = swarm_arc.lock().await;
+            guard.pending_permissions.retain(|p| p.id != request_id);
+            let still_waiting = guard
+                .pending_permissions
+                .iter()
+                .any(|p| p.worker_name == worker_name);
+            let mut w_clone = None;
+            if let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) {
+                if !still_waiting && worker.status == "waiting_permission" {
+                    worker.status = "working".into();
+                    worker.updated_at = now_rfc3339();
+                }
+                w_clone = Some(worker.clone());
+            }
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), w_clone)
+        };
+
+        self.emit(CollabEvent::PermissionResolved {
+            swarm_id: swarm_id.to_string(),
+            request_id: request_id.to_string(),
+        });
+        if let Some(worker) = updated_worker {
+            self.emit(CollabEvent::WorkerUpdated {
+                swarm_id: swarm_id.to_string(),
+                worker,
+            });
+        }
+        self.notify_board(swarm_id, snapshot.last_seq, "permission");
+        Ok(snapshot)
+    }
+
+    pub async fn verify_swarm(&self, req: CollabVerifySwarmRequest) -> Result<SwarmSession> {
+        let command = req.command.trim().to_string();
+        if command.is_empty() {
+            return Err(Error::Other("verification command is empty".into()));
+        }
+
+        let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
+        let target_cwd = {
+            let guard = swarm_arc.lock().await;
+            if let Some(explicit) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                explicit.to_string()
+            } else if let Some(w_name) = req
+                .worker_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let norm = normalize_worker_name(w_name)?;
+                guard
+                    .workers
+                    .iter()
+                    .find(|w| w.name == norm)
+                    .map(|w| w.cwd.clone())
+                    .ok_or_else(|| {
+                        Error::Other(format!(
+                            "worker '{norm}' not found in swarm {}",
+                            req.swarm_id
+                        ))
+                    })?
+            } else {
+                guard.cwd.clone()
+            }
+        };
+
+        if !Path::new(&target_cwd).is_dir() {
+            return Err(Error::Other(format!("cwd not a directory: {target_cwd}")));
+        }
+
+        let run_id = Uuid::new_v4().to_string();
+        let started_at = now_rfc3339();
+        let output = run_supervised_shell(&command, &target_cwd, VERIFY_TIMEOUT).await?;
+        let ended_at = now_rfc3339();
+
+        let dir = self.runs_dir_for_verify(&run_id)?;
+        let stdout_path = dir.join("verification-stdout.log");
+        let stderr_path = dir.join("verification-stderr.log");
+        write_text(&stdout_path, &output.stdout)?;
+        write_text(&stderr_path, &output.stderr)?;
+
+        let stdout_prev = preview(&output.stdout);
+        let stderr_prev = preview(&output.stderr);
+        let record = VerificationRecord {
+            id: run_id,
+            command: command.clone(),
+            cwd: target_cwd.clone(),
+            started_at,
+            ended_at,
+            exit_code: output.exit_code,
+            stdout_path: stdout_path.display().to_string(),
+            stderr_path: stderr_path.display().to_string(),
+            stdout_preview: stdout_prev.clone(),
+            stderr_preview: stderr_prev.clone(),
+        };
+
+        let (snapshot, board_msg) = {
+            let mut guard = swarm_arc.lock().await;
+            guard.verifications.push(record);
+            guard.last_seq += 1;
+            let status_label = if output.exit_code == 0 {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            let snippet = if !stdout_prev.trim().is_empty() {
+                truncate_chars(stdout_prev.trim(), 600)
+            } else if !stderr_prev.trim().is_empty() {
+                truncate_chars(stderr_prev.trim(), 600)
+            } else {
+                "(no output)".to_string()
+            };
+            let text = format!(
+                "[RESULT] 验证命令 `{command}` ({status_label}, exit={})\n目录: `{target_cwd}`\n{snippet}",
+                output.exit_code
+            );
+            let msg = BoardMessage {
+                seq: guard.last_seq,
+                id: Uuid::new_v4().to_string(),
+                swarm_id: req.swarm_id.clone(),
+                author: "coordinator".into(),
+                author_provider: None,
+                mentions: parse_board_mentions(&text),
+                tags: parse_board_tags(&text),
+                text,
+                reply_to_seq: None,
+                created_at: now_rfc3339(),
+            };
+            guard.board.push(msg.clone());
+            self.disk_append_board(&req.swarm_id, &msg)?;
+            self.disk_write_swarm(&mut guard)?;
+            (guard.clone(), msg)
+        };
+
+        self.emit(CollabEvent::BoardMessage {
+            swarm_id: req.swarm_id.clone(),
+            message: board_msg.clone(),
+        });
+        self.emit(CollabEvent::SwarmUpdated {
+            swarm_id: req.swarm_id.clone(),
+            swarm: snapshot.clone(),
+        });
+        self.notify_board(&req.swarm_id, board_msg.seq, "verification");
+        Ok(snapshot)
+    }
+
+    pub async fn delete_swarm(
+        &self,
+        swarm_id: &str,
+        discard_worktrees: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let existing = match self.get_or_load_swarm(swarm_id).await {
+            Ok(arc) => {
+                let guard = arc.lock().await;
+                Some(guard.clone())
+            }
+            Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+
+        // Tear down all live workers and clean up collab worktrees for this swarm.
+        let matching_keys: Vec<(String, String)> = self
+            .inner
+            .live_workers
+            .iter()
+            .filter(|entry| entry.key().0 == swarm_id)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in matching_keys {
+            if let Some((_, handle)) = self.inner.live_workers.remove(&key) {
+                let cwd = existing
+                    .as_ref()
+                    .and_then(|s| s.workers.iter().find(|w| w.name == key.1))
+                    .map(|w| w.cwd.clone())
+                    .unwrap_or_default();
+                teardown_worker_handle(handle, &cwd).await;
+            }
+        }
+
+        let mut retained = Vec::new();
+        if let Some(swarm) = &existing {
+            for worker in swarm.workers.iter().filter(|worker| {
+                worker.workspace_mode == "worktree" && worker.worktree_branch.is_some()
+            }) {
+                let root = self.worktrees_dir()?;
+                let repo = PathBuf::from(&swarm.cwd);
+                let path = PathBuf::from(&worker.cwd);
+                let branch = worker.worktree_branch.clone();
+                let removed = tokio::task::spawn_blocking(move || {
+                    remove_worker_worktree_in(
+                        &root,
+                        &repo,
+                        &path,
+                        branch.as_deref(),
+                        discard_worktrees,
+                    )
+                })
+                .await
+                .map_err(|error| Error::Other(error.to_string()))??;
+                if !removed {
+                    retained.push(worker.cwd.clone());
+                }
+            }
+        }
+
+        self.inner
+            .pending_permissions
+            .retain(|_, (sid, _)| sid != swarm_id);
+        self.inner
+            .tokens
+            .retain(|_, scope| scope.swarm_id.as_deref() != Some(swarm_id));
+        self.inner.swarm_settings.remove(swarm_id);
+        let removed_mem = self.inner.swarms.remove(swarm_id).is_some();
+        let removed_disk = self.disk_delete_swarm(swarm_id)?;
+
+        let existed = removed_mem || removed_disk || existing.is_some();
+        if existed {
+            self.emit(CollabEvent::SwarmDeleted {
+                swarm_id: swarm_id.to_string(),
+            });
+        }
+        Ok(existed.then_some(retained))
+    }
+
+    pub async fn delete_swarms_for_session(&self, cwd: &str, session_id: &str) -> Result<usize> {
+        let swarms = self.list_swarms(Some(cwd)).await?;
+        let mut deleted = 0;
+        for swarm in swarms {
+            let stored = swarm.claude_session_id.as_deref();
+            let resolved = stored
+                .map(resolve_runtime_session_id)
+                .transpose()?
+                .flatten();
+            if stored == Some(session_id) || resolved.as_deref() == Some(session_id) {
+                if self.delete_swarm(&swarm.id, false).await?.is_some() {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Rebind any in-memory swarms and tokens from a runtime session ID to the real Claude session ID.
+    pub fn rebind_runtime_session(&self, runtime_session_id: &str, claude_session_id: &str) {
+        for mut entry in self.inner.tokens.iter_mut() {
+            if entry.value().runtime_session_id.as_deref() == Some(runtime_session_id) {
+                entry.value_mut().runtime_session_id = Some(claude_session_id.to_string());
+            }
+        }
+        let broker = self.clone();
+        let rid = runtime_session_id.to_string();
+        let cid = claude_session_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let arcs: Vec<Arc<AsyncMutex<SwarmSession>>> = broker
+                    .inner
+                    .swarms
+                    .iter()
+                    .map(|e| e.value().clone())
+                    .collect();
+                for arc in arcs {
+                    let mut guard = arc.lock().await;
+                    if guard.claude_session_id.as_deref() == Some(rid.as_str()) {
+                        guard.claude_session_id = Some(cid.clone());
+                        let _ = broker.disk_write_swarm(&mut guard);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Graceful async shutdown: sends `session/close` to live ACP workers, stops native workers & TCP server.
+    #[allow(dead_code)]
+    pub async fn shutdown(&self) {
+        if let Some(tx) = self.inner.listener_shutdown.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        *self.inner.listener_state.lock().await = None;
+
+        let keys: Vec<(String, String)> = self
+            .inner
+            .live_workers
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for key in keys {
+            if let Some((_, handle)) = self.inner.live_workers.remove(&key) {
+                // Clone Arc and drop DashMap shard guard BEFORE awaiting lock.
+                let swarm_arc = self.inner.swarms.get(&key.0).map(|e| e.value().clone());
+                let cwd = if let Some(sw) = swarm_arc {
+                    let guard = sw.lock().await;
+                    guard
+                        .workers
+                        .iter()
+                        .find(|w| w.name == key.1)
+                        .map(|w| w.cwd.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                teardown_worker_handle(handle, &cwd).await;
+            }
+        }
+        self.inner.pending_permissions.clear();
+        self.inner.tokens.clear();
+    }
+
+    /// Synchronous non-blocking shutdown safe for Tauri `RunEvent::Exit` / `ExitRequested`.
+    pub fn shutdown_sync(&self) {
+        if let Some(tx) = self.inner.listener_shutdown.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        let keys: Vec<(String, String)> = self
+            .inner
+            .live_workers
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for key in keys {
+            if let Some((_, handle)) = self.inner.live_workers.remove(&key) {
+                handle.closed.store(true, Ordering::SeqCst);
+                handle.mark_cancelled();
+                handle.signal_native_cancel();
+                if let Some(acp) = handle.take_acp() {
+                    let _ = acp.client.session_cancel(&acp.session_id);
+                    // Terminate process tree immediately even if an inflight turn holds another Arc clone.
+                    acp.client.terminate_now();
+                    acp.abort_pumps();
+                    drop(acp);
+                }
+            }
+        }
+        self.inner.pending_permissions.clear();
+        self.inner.tokens.clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // Worker Execution Engine (ACP + Native CLIs)
+    // -----------------------------------------------------------------------
+
+    async fn ensure_live_worker_handle(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        provider_id: &str,
+        initial_seq: u64,
+        external_session_id: Option<String>,
+        settings: &CollabRuntimeSettings,
+    ) -> Result<Arc<LiveWorkerHandle>> {
+        settings.require_enabled_provider(provider_id)?;
+        let key = (swarm_id.to_string(), worker_name.to_string());
+        if let Some(existing) = self.inner.live_workers.get(&key) {
+            if !existing.closed.load(Ordering::SeqCst) {
+                return Ok(existing.value().clone());
+            }
+        }
+
+        let mut overrides = provider_path_overrides_from_env();
+        for (k, v) in &settings.provider_paths {
+            if !v.trim().is_empty() {
+                overrides.insert(k.clone(), PathBuf::from(v));
+            }
+        }
+        let launch =
+            resolve_provider_launch(provider_id, &overrides, &settings.custom_acp_providers)
+                .await?;
+        let handle = Arc::new(LiveWorkerHandle::new(
+            launch,
+            initial_seq,
+            external_session_id,
+        ));
+        self.inner.live_workers.insert(key, handle.clone());
+        Ok(handle)
+    }
+
+    async fn build_unread_board_prompt(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        handle: &LiveWorkerHandle,
+        up_to_seq: u64,
+    ) -> String {
+        let last_seen = handle.last_seen_board_seq.load(Ordering::SeqCst);
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return format!("You were mentioned on the board (#{up_to_seq}). Please respond.");
+        };
+        let guard = swarm_arc.lock().await;
+        let unread: Vec<String> = guard
+            .board
+            .iter()
+            .filter(|m| m.seq > last_seen && m.seq <= up_to_seq)
+            .map(|m| format!("#{} {}: {}", m.seq, m.author, m.text))
+            .collect();
+        if unread.is_empty() {
+            format!(
+                "You (@{worker_name}) were mentioned on the shared board. Please review and respond."
+            )
+        } else {
+            format!(
+                "New shared board messages mentioning @{worker_name}:\n{}\n\nPlease review and reply concisely.",
+                unread.join("\n")
+            )
+        }
+    }
+
+    fn execute_worker_turn<'a>(
+        &'a self,
+        swarm_id: String,
+        worker_name: String,
+        handle: Arc<LiveWorkerHandle>,
+        user_message: String,
+        is_initial_turn: bool,
+        expected_gen: u64,
+        settings: CollabRuntimeSettings,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.execute_worker_turn_inner(
+                swarm_id,
+                worker_name,
+                handle,
+                user_message,
+                is_initial_turn,
+                expected_gen,
+                settings,
+            )
+            .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_worker_turn_inner(
+        &self,
+        swarm_id: String,
+        worker_name: String,
+        handle: Arc<LiveWorkerHandle>,
+        user_message: String,
+        is_initial_turn: bool,
+        expected_gen: u64,
+        settings: CollabRuntimeSettings,
+    ) {
+        let _turn_guard = handle.turn_lock.clone().lock_owned().await;
+        if handle.is_turn_cancelled(expected_gen) {
+            return;
+        }
+        handle.posted_during_turn.store(0, Ordering::SeqCst);
+
+        let Ok(swarm_arc) = self.get_or_load_swarm(&swarm_id).await else {
+            return;
+        };
+
+        // Mark worker working & snapshot parameters.
+        let (worker_snap, swarm_title, swarm_goal, swarm_cwd, recent_board) = {
+            let mut guard = swarm_arc.lock().await;
+            let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) else {
+                return;
+            };
+            if worker.status == "closed" {
+                return;
+            }
+            worker.status = "working".into();
+            worker.updated_at = now_rfc3339();
+            let w_clone = worker.clone();
+            let title = guard.title.clone();
+            let goal = guard.goal.clone();
+            let sw_cwd = guard.cwd.clone();
+            let board_tail: Vec<String> = guard
+                .board
+                .iter()
+                .rev()
+                .take(8)
+                .rev()
+                .map(|m| format!("#{} {}: {}", m.seq, m.author, truncate_chars(&m.text, 400)))
+                .collect();
+            let _ = self.disk_write_swarm(&mut guard);
+            (w_clone, title, goal, sw_cwd, board_tail)
+        };
+
+        self.emit(CollabEvent::WorkerUpdated {
+            swarm_id: swarm_id.clone(),
+            worker: worker_snap.clone(),
+        });
+
+        let baseline = if worker_snap.write_allowed || worker_snap.workspace_mode == "worktree" {
+            Some(crate::review_snapshot::start(worker_snap.cwd.clone(), None).await)
+        } else {
+            None
+        };
+
+        let role_contract = build_worker_system_contract(
+            &swarm_id,
+            &swarm_title,
+            &swarm_goal,
+            &worker_snap,
+            handle.launch.protocol == "acp",
+        );
+
+        let turn_outcome = if handle.is_turn_cancelled(expected_gen) {
+            Ok(TurnFinish::Cancelled)
+        } else if handle.launch.protocol == "acp" {
+            self.run_acp_worker_turn(
+                &swarm_id,
+                &worker_snap,
+                &swarm_cwd,
+                &handle,
+                &role_contract,
+                &user_message,
+                &recent_board,
+                is_initial_turn,
+                expected_gen,
+                &settings,
+            )
+            .await
+        } else {
+            self.run_native_worker_turn(
+                &swarm_id,
+                &worker_snap,
+                &handle,
+                &role_contract,
+                &user_message,
+                &recent_board,
+                is_initial_turn,
+                expected_gen,
+            )
+            .await
+        };
+
+        if let Some(baseline) = baseline {
+            let allowed = (worker_snap.workspace_mode == "worktree")
+                .then_some(worker_snap.allowed_paths.as_slice());
+            let (changes, notice) = finish_turn_changes(baseline, allowed)
+                .await
+                .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+            let mut swarm = swarm_arc.lock().await;
+            if let Some(worker) = swarm
+                .workers
+                .iter_mut()
+                .find(|worker| worker.name == worker_name)
+            {
+                worker.changed_files = changes;
+                worker.change_notice = notice;
+            }
+        }
+        if handle.closed.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // Finalize turn state.
+        match turn_outcome {
+            Ok(TurnFinish::Completed { reply_text }) => {
+                let summary_candidate = reply_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, MAX_SUMMARY_CHARS));
+
+                let (updated_worker, final_summary, last_seq) = {
+                    let mut guard = swarm_arc.lock().await;
+                    let fallback_summary = summary_candidate.or_else(|| {
+                        guard
+                            .workers
+                            .iter()
+                            .find(|w| w.name == worker_name)
+                            .and_then(|w| {
+                                w.entries
+                                    .iter()
+                                    .rev()
+                                    .find(|e| {
+                                        e.kind == "message"
+                                            && e.text
+                                                .as_deref()
+                                                .is_some_and(|t| !t.trim().is_empty())
+                                    })
+                                    .and_then(|e| e.text.as_deref())
+                                    .map(|t| truncate_chars(t.trim(), MAX_SUMMARY_CHARS))
+                            })
+                    });
+
+                    let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name)
+                    else {
+                        return;
+                    };
+                    if !matches!(worker.status.as_str(), "closed" | "cancelled") {
+                        worker.status = "idle".into();
+                    }
+                    if let Some(ref s) = fallback_summary {
+                        worker.last_summary = Some(s.clone());
+                    }
+                    worker.updated_at = now_rfc3339();
+                    let w_clone = worker.clone();
+                    let _ = self.disk_write_swarm(&mut guard);
+                    (w_clone, fallback_summary, guard.last_seq)
+                };
+
+                self.emit(CollabEvent::WorkerUpdated {
+                    swarm_id: swarm_id.clone(),
+                    worker: updated_worker,
+                });
+
+                // If worker didn't already call `swarm_board_post` during the turn,
+                // post its final reply summary onto the board so Coordinator & peers see it!
+                if !handle.closed.load(Ordering::SeqCst)
+                    && handle.posted_during_turn.load(Ordering::SeqCst) == 0
+                {
+                    if let Some(summary) = final_summary {
+                        let board_text = if parse_board_tags(&summary).is_empty() {
+                            if summary.starts_with('@') {
+                                format!("[RESULT] {summary}")
+                            } else {
+                                format!("@coordinator [RESULT] {summary}")
+                            }
+                        } else {
+                            summary
+                        };
+                        let _ = self
+                            .post_board(CollabPostBoardRequest {
+                                swarm_id: swarm_id.clone(),
+                                author: Some(worker_name.clone()),
+                                text: board_text,
+                                reply_to_seq: None,
+                                wake_mentions: Some(true),
+                            })
+                            .await;
+                    } else {
+                        self.notify_board(&swarm_id, last_seq, "worker");
+                    }
+                } else {
+                    self.notify_board(&swarm_id, last_seq, "worker");
+                }
+            }
+            Ok(TurnFinish::Cancelled) => {
+                let (updated_worker, removed_perms, last_seq) = {
+                    let mut guard = swarm_arc.lock().await;
+                    let mut removed = Vec::new();
+                    guard.pending_permissions.retain(|p| {
+                        if p.worker_name == worker_name {
+                            removed.push(p.id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for id in &removed {
+                        self.inner.pending_permissions.remove(id);
+                    }
+                    let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name)
+                    else {
+                        return;
+                    };
+                    if worker.status != "closed" {
+                        worker.status = "cancelled".into();
+                        worker.updated_at = now_rfc3339();
+                    }
+                    let w_clone = worker.clone();
+                    let _ = self.disk_write_swarm(&mut guard);
+                    (w_clone, removed, guard.last_seq)
+                };
+                for request_id in removed_perms {
+                    self.emit(CollabEvent::PermissionResolved {
+                        swarm_id: swarm_id.clone(),
+                        request_id,
+                    });
+                }
+                self.emit(CollabEvent::WorkerUpdated {
+                    swarm_id: swarm_id.clone(),
+                    worker: updated_worker,
+                });
+                self.notify_board(&swarm_id, last_seq, "worker");
+            }
+            Err(err) => {
+                if handle.is_turn_cancelled(expected_gen) {
+                    return;
+                }
+                let is_auth = is_auth_required_error(&err);
+                let status_str = if is_auth { "auth_required" } else { "failed" };
+                let entry_kind = if is_auth { "auth_required" } else { "error" };
+                let entry_title = if is_auth {
+                    "需要登录认证"
+                } else {
+                    "Worker 执行失败"
+                };
+                let detail = err.to_string();
+
+                let (updated_worker, new_entry, removed_perms, last_seq) = {
+                    let mut guard = swarm_arc.lock().await;
+                    let mut removed = Vec::new();
+                    guard.pending_permissions.retain(|p| {
+                        if p.worker_name == worker_name {
+                            removed.push(p.id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for id in &removed {
+                        self.inner.pending_permissions.remove(id);
+                    }
+                    let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name)
+                    else {
+                        return;
+                    };
+                    if worker.status == "closed" {
+                        return;
+                    }
+                    worker.status = status_str.into();
+                    worker.last_summary = Some(truncate_chars(&detail, 400));
+                    let entry = push_worker_entry(
+                        worker,
+                        entry_kind,
+                        Some(entry_title.into()),
+                        Some(detail.clone()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    worker.updated_at = now_rfc3339();
+                    let w_clone = worker.clone();
+                    let _ = self.disk_write_swarm(&mut guard);
+                    (w_clone, entry, removed, guard.last_seq)
+                };
+
+                for request_id in removed_perms {
+                    self.emit(CollabEvent::PermissionResolved {
+                        swarm_id: swarm_id.clone(),
+                        request_id,
+                    });
+                }
+                self.emit(CollabEvent::WorkerEntry {
+                    swarm_id: swarm_id.clone(),
+                    worker_name: worker_name.clone(),
+                    entry: new_entry,
+                    append: false,
+                });
+                self.emit(CollabEvent::WorkerUpdated {
+                    swarm_id: swarm_id.clone(),
+                    worker: updated_worker,
+                });
+                self.notify_board(&swarm_id, last_seq, if is_auth { "auth" } else { "worker" });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_acp_worker_turn(
+        &self,
+        swarm_id: &str,
+        worker: &SwarmWorker,
+        swarm_cwd: &str,
+        handle: &Arc<LiveWorkerHandle>,
+        role_contract: &str,
+        user_message: &str,
+        recent_board: &[String],
+        is_initial_turn: bool,
+        expected_gen: u64,
+        settings: &CollabRuntimeSettings,
+    ) -> Result<TurnFinish> {
+        let needs_new_session = worker.clear_on_new_task && !is_initial_turn;
+        let mut live_session = handle.current_acp();
+
+        // If `clear_on_new_task` is enabled on a follow-up turn, start a fresh ACP session on the live client.
+        if needs_new_session {
+            if let Some(existing) = live_session.take() {
+                let _ = existing.client.session_close(&existing.session_id).await;
+                let worker_mcp = self
+                    .build_worker_acp_mcp_server(swarm_id, &worker.name, &worker.cwd, settings)
+                    .await?;
+                let additional_dirs = if worker.cwd != swarm_cwd {
+                    vec![swarm_cwd.to_string()]
+                } else {
+                    Vec::new()
+                };
+                let info = existing
+                    .client
+                    .session_new(
+                        &worker.cwd,
+                        vec![worker_mcp],
+                        additional_dirs,
+                        Some(role_contract.to_string()),
+                    )
+                    .await
+                    .map_err(Error::from)?;
+
+                let config_options = apply_requested_acp_options(
+                    &existing.client,
+                    &info.session_id,
+                    worker,
+                    info.config_options,
+                )
+                .await;
+                *handle.external_session_id.lock().unwrap() = Some(info.session_id.clone());
+                self.update_worker_session_meta(
+                    swarm_id,
+                    &worker.name,
+                    Some(info.session_id.clone()),
+                    config_options,
+                )
+                .await;
+
+                let refreshed = Arc::new(LiveAcpSession {
+                    client: existing.client.clone(),
+                    session_id: info.session_id,
+                    capabilities: existing.capabilities.clone(),
+                    system_prompt_accepted: info.system_prompt_accepted,
+                    update_tx: existing.update_tx.clone(),
+                    flush_rx: existing.flush_rx.clone(),
+                    next_flush_seq: AtomicU64::new(existing.next_flush_seq.load(Ordering::SeqCst)),
+                    pump_tasks: StdMutex::new(
+                        existing.pump_tasks.lock().unwrap().drain(..).collect(),
+                    ),
+                });
+                handle.set_acp(refreshed.clone());
+                live_session = Some(refreshed);
+            }
+        }
+
+        let session = match live_session {
+            Some(existing) => existing,
+            None => {
+                self.spawn_and_init_acp_session(
+                    swarm_id,
+                    worker,
+                    swarm_cwd,
+                    handle,
+                    role_contract,
+                    settings,
+                )
+                .await?
+            }
+        };
+
+        if handle.is_turn_cancelled(expected_gen) {
+            return Ok(TurnFinish::Cancelled);
+        }
+
+        let prompt_text = if is_initial_turn {
+            if session.system_prompt_accepted {
+                format_turn_prompt(None, user_message, recent_board)
+            } else {
+                format_turn_prompt(Some(role_contract), user_message, recent_board)
+            }
+        } else {
+            format_turn_prompt(None, user_message, &[])
+        };
+
+        // Record entry count before prompt so we only extract this turn's assistant messages.
+        let entries_before = self.worker_entry_count(swarm_id, &worker.name).await;
+
+        let prompt_res = tokio::time::timeout(
+            ACP_TURN_TIMEOUT,
+            session.client.session_prompt(
+                &session.session_id,
+                vec![json!({ "type": "text", "text": prompt_text })],
+            ),
+        )
+        .await;
+
+        let result = match prompt_res {
+            Ok(Ok(res)) => res,
+            Ok(Err(acp_err)) => {
+                if matches!(
+                    acp_err,
+                    AcpError::Closed { .. } | AcpError::Io(_) | AcpError::AuthRequired { .. }
+                ) {
+                    if let Some(dead) = handle.take_acp() {
+                        dead.client.terminate_now();
+                        dead.abort_pumps();
+                    }
+                }
+                return Err(Error::from(acp_err));
+            }
+            Err(_) => {
+                let _ = session.client.session_cancel(&session.session_id);
+                return Err(Error::Other(format!(
+                    "ACP worker '{}' turn timed out after {}s",
+                    worker.name,
+                    ACP_TURN_TIMEOUT.as_secs()
+                )));
+            }
+        };
+
+        // Deterministic FIFO barrier: ensure every `session/update` emitted during
+        // `session/prompt` has been applied to `SwarmSession` before finalizing!
+        session.wait_for_updates_flush().await;
+
+        if result.stop_reason == "cancelled" || handle.is_turn_cancelled(expected_gen) {
+            return Ok(TurnFinish::Cancelled);
+        }
+
+        let reply_text = self
+            .extract_worker_reply_since(swarm_id, &worker.name, entries_before)
+            .await;
+        Ok(TurnFinish::Completed { reply_text })
+    }
+
+    async fn spawn_and_init_acp_session(
+        &self,
+        swarm_id: &str,
+        worker: &SwarmWorker,
+        swarm_cwd: &str,
+        handle: &Arc<LiveWorkerHandle>,
+        role_contract: &str,
+        settings: &CollabRuntimeSettings,
+    ) -> Result<Arc<LiveAcpSession>> {
+        let worker_mcp = self
+            .build_worker_acp_mcp_server(swarm_id, &worker.name, &worker.cwd, settings)
+            .await?;
+
+        let launch_cfg = AcpLaunchConfig {
+            command: handle.launch.executable.clone(),
+            args: handle.launch.base_args.clone(),
+            cwd: PathBuf::from(&worker.cwd),
+            env: handle.launch.env.clone(),
+            strip_parent_host_env: true,
+            is_antigravity: handle.launch.is_antigravity,
+        };
+
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let (perm_tx, perm_rx) = mpsc::unbounded_channel();
+        let (flush_tx, flush_rx) = watch::channel(0u64);
+
+        let client = Arc::new(
+            AcpClient::spawn(launch_cfg, update_tx.clone(), perm_tx).map_err(Error::from)?,
+        );
+
+        let update_pump = self.spawn_acp_update_pump(
+            swarm_id.to_string(),
+            worker.name.clone(),
+            update_rx,
+            flush_tx,
+        );
+        let perm_pump = self.spawn_acp_permission_pump(
+            swarm_id.to_string(),
+            worker.name.clone(),
+            worker.permission_policy.clone(),
+            worker.write_allowed,
+            client.clone(),
+            perm_rx,
+        );
+
+        let init = match client.initialize().await {
+            Ok(init) => init,
+            Err(err) => {
+                update_pump.abort();
+                perm_pump.abort();
+                return Err(Error::from(err));
+            }
+        };
+
+        // Attempt resume if we have a persisted session ID and agent supports resume.
+        let prev_sid = handle.external_session_id.lock().unwrap().clone();
+        let mut resumed_info: Option<(String, Vec<WorkerConfigOption>, bool)> = None;
+        if let Some(sid) = prev_sid {
+            if !worker.clear_on_new_task && init.capabilities.supports_resume {
+                if client
+                    .session_resume(&sid, &worker.cwd, vec![worker_mcp.clone()])
+                    .await
+                    .is_ok()
+                {
+                    resumed_info = Some((sid, worker.config_options.clone(), false));
+                }
+            }
+        }
+
+        let (session_id, initial_options, system_prompt_accepted) = match resumed_info {
+            Some(info) => info,
+            None => {
+                let additional_dirs = if worker.cwd != swarm_cwd {
+                    vec![swarm_cwd.to_string()]
+                } else {
+                    Vec::new()
+                };
+                match client
+                    .session_new(
+                        &worker.cwd,
+                        vec![worker_mcp],
+                        additional_dirs,
+                        Some(role_contract.to_string()),
+                    )
+                    .await
+                {
+                    Ok(info) => (
+                        info.session_id,
+                        info.config_options,
+                        info.system_prompt_accepted,
+                    ),
+                    Err(err) => {
+                        update_pump.abort();
+                        perm_pump.abort();
+                        return Err(Error::from(err));
+                    }
+                }
+            }
+        };
+
+        let config_options =
+            apply_requested_acp_options(&client, &session_id, worker, initial_options).await;
+
+        *handle.external_session_id.lock().unwrap() = Some(session_id.clone());
+        self.update_worker_session_meta(
+            swarm_id,
+            &worker.name,
+            Some(session_id.clone()),
+            config_options,
+        )
+        .await;
+
+        let live = Arc::new(LiveAcpSession {
+            client,
+            session_id,
+            capabilities: init.capabilities,
+            system_prompt_accepted,
+            update_tx,
+            flush_rx,
+            next_flush_seq: AtomicU64::new(1),
+            pump_tasks: StdMutex::new(vec![update_pump, perm_pump]),
+        });
+        handle.set_acp(live.clone());
+        Ok(live)
+    }
+
+    async fn build_worker_acp_mcp_server(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        worker_cwd: &str,
+        settings: &CollabRuntimeSettings,
+    ) -> Result<AcpMcpServer> {
+        let exe = std::env::current_exe()?;
+        let env = self
+            .mint_worker_env(swarm_id, worker_name, worker_cwd, settings)
+            .await?;
+        Ok(AcpMcpServer::stdio(
+            crate::collab::COLLAB_MCP_SERVER_NAME,
+            exe.display().to_string(),
+            vec!["--collab-mcp-server".into()],
+            env,
+        ))
+    }
+
+    fn spawn_acp_update_pump(
+        &self,
+        swarm_id: String,
+        worker_name: String,
+        mut update_rx: mpsc::UnboundedReceiver<AcpUpdateEvent>,
+        flush_tx: watch::Sender<u64>,
+    ) -> JoinHandle<()> {
+        let broker = self.clone();
+        tokio::spawn(async move {
+            let mut updates_since_persist: usize = 0;
+            while let Some(event) = update_rx.recv().await {
+                if let AcpUpdateEvent::Unknown {
+                    ref update_type,
+                    ref raw,
+                    ..
+                } = event
+                {
+                    if update_type == FLUSH_UPDATE_TYPE {
+                        if let Some(seq) = raw.as_u64() {
+                            let _ = flush_tx.send(seq);
+                        }
+                        continue;
+                    }
+                }
+                broker
+                    .apply_acp_update(&swarm_id, &worker_name, event, &mut updates_since_persist)
+                    .await;
+            }
+        })
+    }
+
+    async fn apply_acp_update(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        event: AcpUpdateEvent,
+        updates_since_persist: &mut usize,
+    ) {
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return;
+        };
+
+        let mut emitted_entries: Vec<(NormalizedEntry, bool)> = Vec::new();
+        let mut emitted_worker: Option<SwarmWorker> = None;
+
+        {
+            let mut guard = swarm_arc.lock().await;
+            let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) else {
+                return;
+            };
+
+            let mut should_persist = false;
+            match event {
+                AcpUpdateEvent::AgentMessageChunk { text, .. } => {
+                    if !text.is_empty() {
+                        let (entry, append) = append_or_push_text_entry(worker, "message", &text);
+                        emitted_entries.push((entry, append));
+                        *updates_since_persist += 1;
+                        if *updates_since_persist >= 24 {
+                            should_persist = true;
+                        }
+                    }
+                }
+                AcpUpdateEvent::AgentThoughtChunk { text, .. } => {
+                    if !text.is_empty() {
+                        let (entry, append) = append_or_push_text_entry(worker, "thought", &text);
+                        emitted_entries.push((entry, append));
+                        *updates_since_persist += 1;
+                        if *updates_since_persist >= 24 {
+                            should_persist = true;
+                        }
+                    }
+                }
+                AcpUpdateEvent::ToolCall {
+                    tool_call_id,
+                    title,
+                    tool_kind,
+                    status,
+                    raw_input,
+                    diffs,
+                    ..
+                } => {
+                    let input_preview = raw_input.map(|v| {
+                        truncate_chars(&serde_json::to_string(&v).unwrap_or_default(), 2000)
+                    });
+                    let entry = upsert_tool_call_entry(
+                        worker,
+                        &tool_call_id,
+                        Some(title),
+                        tool_kind,
+                        status.or_else(|| Some("in_progress".into())),
+                        input_preview,
+                    );
+                    emitted_entries.push((entry, false));
+                    for diff in diffs {
+                        let diff_entry = push_worker_entry(
+                            worker,
+                            "diff",
+                            Some(diff.path.clone()),
+                            None,
+                            Some(tool_call_id.clone()),
+                            Some("edit".into()),
+                            Some("completed".into()),
+                            Some(diff.path),
+                            diff.old_text,
+                            diff.new_text,
+                        );
+                        emitted_entries.push((diff_entry, false));
+                    }
+                    should_persist = true;
+                }
+                AcpUpdateEvent::ToolCallUpdate {
+                    tool_call_id,
+                    title,
+                    tool_kind,
+                    status,
+                    text,
+                    diffs,
+                    raw_output,
+                    ..
+                } => {
+                    let output_text = text.or_else(|| {
+                        raw_output.map(|v| {
+                            truncate_chars(&serde_json::to_string(&v).unwrap_or_default(), 4000)
+                        })
+                    });
+                    let entry = upsert_tool_call_entry(
+                        worker,
+                        &tool_call_id,
+                        title,
+                        tool_kind,
+                        status,
+                        output_text,
+                    );
+                    emitted_entries.push((entry, false));
+                    for diff in diffs {
+                        let diff_entry = push_worker_entry(
+                            worker,
+                            "diff",
+                            Some(diff.path.clone()),
+                            None,
+                            Some(tool_call_id.clone()),
+                            Some("edit".into()),
+                            Some("completed".into()),
+                            Some(diff.path),
+                            diff.old_text,
+                            diff.new_text,
+                        );
+                        emitted_entries.push((diff_entry, false));
+                    }
+                    should_persist = true;
+                }
+                AcpUpdateEvent::Plan { entries, .. } => {
+                    let formatted = entries
+                        .iter()
+                        .map(|item| {
+                            let st = item.status.as_deref().unwrap_or("pending");
+                            format!("[{st}] {}", item.content)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !formatted.is_empty() {
+                        let entry = push_worker_entry(
+                            worker,
+                            "plan",
+                            Some("执行计划".into()),
+                            Some(formatted),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        emitted_entries.push((entry, false));
+                        should_persist = true;
+                    }
+                }
+                AcpUpdateEvent::ConfigOptionUpdate { config_options, .. } => {
+                    if !config_options.is_empty() {
+                        for opt in &config_options {
+                            apply_config_field_to_worker(worker, &opt.id, &opt.current_value);
+                        }
+                        worker.config_options = config_options;
+                        worker.updated_at = now_rfc3339();
+                        emitted_worker = Some(worker.clone());
+                        should_persist = true;
+                    }
+                }
+                AcpUpdateEvent::UsageUpdate { usage, .. } => {
+                    worker.usage = Some(usage);
+                    worker.updated_at = now_rfc3339();
+                    emitted_worker = Some(worker.clone());
+                    should_persist = true;
+                }
+                AcpUpdateEvent::SessionInfoUpdate { .. } | AcpUpdateEvent::Unknown { .. } => {}
+            }
+
+            if should_persist {
+                *updates_since_persist = 0;
+                let _ = self.disk_write_swarm(&mut guard);
+            }
+        }
+
+        for (entry, append) in emitted_entries {
+            self.emit(CollabEvent::WorkerEntry {
+                swarm_id: swarm_id.to_string(),
+                worker_name: worker_name.to_string(),
+                entry,
+                append,
+            });
+        }
+        if let Some(worker) = emitted_worker {
+            self.emit(CollabEvent::WorkerUpdated {
+                swarm_id: swarm_id.to_string(),
+                worker,
+            });
+        }
+    }
+
+    fn spawn_acp_permission_pump(
+        &self,
+        swarm_id: String,
+        worker_name: String,
+        permission_policy: String,
+        write_allowed: bool,
+        client: Arc<AcpClient>,
+        mut perm_rx: mpsc::UnboundedReceiver<AcpPermissionRequest>,
+    ) -> JoinHandle<()> {
+        let broker = self.clone();
+        tokio::spawn(async move {
+            while let Some(req) = perm_rx.recv().await {
+                if let Some(allow) =
+                    automatic_permission(&permission_policy, write_allowed, req.kind.as_deref())
+                {
+                    let kinds = if allow {
+                        ["allow_once", "allow_always"]
+                    } else {
+                        ["reject_once", "reject_always"]
+                    };
+                    let chosen = kinds
+                        .into_iter()
+                        .find_map(|kind| req.options.iter().find(|option| option.kind == kind))
+                        .map(|option| option.option_id.as_str());
+                    let _ = client.respond_permission(&req.request_id, chosen, chosen.is_none());
+                    continue;
+                }
+
+                // `ask_user` policy: surface to UI + Coordinator and wait for `resolve_permission`.
+                let pending = PendingPermissionRequest {
+                    id: req.request_id.clone(),
+                    swarm_id: swarm_id.clone(),
+                    worker_name: worker_name.clone(),
+                    tool_call_id: req.tool_call_id.clone(),
+                    title: req.title.clone(),
+                    kind: req.kind.clone(),
+                    raw_input: req.raw_input.clone(),
+                    options: req.options.clone(),
+                    created_at: now_rfc3339(),
+                };
+
+                broker
+                    .inner
+                    .pending_permissions
+                    .insert(pending.id.clone(), (swarm_id.clone(), worker_name.clone()));
+
+                let Ok(swarm_arc) = broker.get_or_load_swarm(&swarm_id).await else {
+                    let _ = client.respond_permission(&req.request_id, None, true);
+                    continue;
+                };
+
+                let (updated_worker, last_seq) = {
+                    let mut guard = swarm_arc.lock().await;
+                    guard.pending_permissions.push(pending.clone());
+                    let mut w_clone = None;
+                    if let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) {
+                        worker.status = "waiting_permission".into();
+                        worker.updated_at = now_rfc3339();
+                        w_clone = Some(worker.clone());
+                    }
+                    let _ = broker.disk_write_swarm(&mut guard);
+                    (w_clone, guard.last_seq)
+                };
+
+                broker.emit(CollabEvent::PermissionRequested {
+                    swarm_id: swarm_id.clone(),
+                    request: pending,
+                });
+                if let Some(worker) = updated_worker {
+                    broker.emit(CollabEvent::WorkerUpdated {
+                        swarm_id: swarm_id.clone(),
+                        worker,
+                    });
+                }
+                broker.notify_board(&swarm_id, last_seq, "permission");
+            }
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Native CLI Streaming Worker Engine (Codex / Claude / OpenCode)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_worker_turn(
+        &self,
+        swarm_id: &str,
+        worker: &SwarmWorker,
+        handle: &Arc<LiveWorkerHandle>,
+        role_contract: &str,
+        user_message: &str,
+        recent_board: &[String],
+        is_initial_turn: bool,
+        expected_gen: u64,
+    ) -> Result<TurnFinish> {
+        let prev_sid = if worker.clear_on_new_task {
+            None
+        } else {
+            handle.external_session_id.lock().unwrap().clone()
+        };
+
+        let prompt_text = if is_initial_turn || prev_sid.is_none() {
+            format_turn_prompt(Some(role_contract), user_message, recent_board)
+        } else {
+            format_turn_prompt(None, user_message, &[])
+        };
+
+        let mut args: Vec<String> = Vec::new();
+        let mut preset_claude_sid: Option<String> = None;
+
+        match handle.launch.protocol.as_str() {
+            "native_codex" => {
+                if let Some(ref thread_id) = prev_sid {
+                    args.extend([
+                        "exec".into(),
+                        "resume".into(),
+                        thread_id.clone(),
+                        "--json".into(),
+                        "--skip-git-repo-check".into(),
+                    ]);
+                } else {
+                    let sandbox = if worker.write_allowed {
+                        "workspace-write"
+                    } else {
+                        "read-only"
+                    };
+                    args.push("exec".into());
+                    #[cfg(target_os = "windows")]
+                    args.extend(["-c".into(), "windows.sandbox=unelevated".into()]);
+                    args.extend([
+                        "--cd".into(),
+                        worker.cwd.clone(),
+                        "--sandbox".into(),
+                        sandbox.into(),
+                        "--json".into(),
+                        "--skip-git-repo-check".into(),
+                    ]);
+                }
+                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.extend(["--model".into(), model.into()]);
+                }
+                // `-` tells Codex CLI to read prompt from stdin (avoids Windows 32KB CLI limit!).
+                args.push("-".into());
+            }
+            "native_claude" => {
+                let perm_mode = worker.mode.as_deref().filter(|s| !s.is_empty()).unwrap_or(
+                    if worker.write_allowed {
+                        "acceptEdits"
+                    } else {
+                        "plan"
+                    },
+                );
+                args.extend([
+                    "-p".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--verbose".into(),
+                    "--permission-mode".into(),
+                    perm_mode.into(),
+                ]);
+                if let Some(ref sid) = prev_sid {
+                    args.extend(["--resume".into(), sid.clone()]);
+                } else {
+                    let sid = Uuid::new_v4().to_string();
+                    args.extend(["--session-id".into(), sid.clone()]);
+                    preset_claude_sid = Some(sid);
+                }
+                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.extend(["--model".into(), model.into()]);
+                }
+            }
+            "native_opencode" => {
+                args.extend(["run".into(), "--format".into(), "json".into()]);
+                if let Some(ref sid) = prev_sid {
+                    args.extend(["--session".into(), sid.clone()]);
+                }
+                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.extend(["--model".into(), model.into()]);
+                }
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "unsupported native worker protocol: {other}"
+                )));
+            }
+        }
+
+        if let Some(sid) = preset_claude_sid {
+            handle.record_claude_session(sid.clone());
+            *handle.external_session_id.lock().unwrap() = Some(sid.clone());
+            self.update_worker_session_meta(swarm_id, &worker.name, Some(sid), Vec::new())
+                .await;
+        }
+
+        let (program, resolved_args) = resolve_spawn_command(&handle.launch.executable, &args);
+        let mut cmd = Command::new(&program);
+        cmd.args(&resolved_args)
+            .current_dir(&worker.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for key in PARENT_HOST_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &handle.launch.env {
+            cmd.env(k, v);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+        hide_tokio_window(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            Error::Other(format!("spawn native worker {}: {err}", worker.provider))
+        })?;
+        let tree = ProcessTree::attach(&child)?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Other("failed to capture native worker stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Other("failed to capture native worker stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Other("failed to capture native worker stderr".into()))?;
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        *handle.native_cancel.lock().unwrap() = Some(stop_tx.clone());
+
+        // Write prompt via stdin and close stdin cleanly so CLI executes immediately.
+        let prompt_bytes = prompt_text.into_bytes();
+        let stdin_task = tokio::spawn(async move {
+            let _ = stdin.write_all(&prompt_bytes).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.flush().await;
+            let _ = stdin.shutdown().await;
+        });
+
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut lines = Vec::new();
+            while let Ok(Some(line)) = read_bounded_ndjson_line(&mut reader, 256 * 1024).await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && lines.len() < 80 {
+                    lines.push(trimmed.to_string());
+                }
+            }
+            lines.join("\n")
+        });
+
+        let entries_before = self.worker_entry_count(swarm_id, &worker.name).await;
+        let broker = self.clone();
+        let sw_id = swarm_id.to_string();
+        let w_name = worker.name.clone();
+        let protocol = handle.launch.protocol.clone();
+        let handle_for_out = handle.clone();
+
+        let stdout_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut final_result_text: Option<String> = None;
+            while let Ok(Some(line)) =
+                read_bounded_ndjson_line(&mut reader, MAX_BROKER_FRAME_BYTES).await
+            {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(res_text) = broker
+                    .apply_native_stdout_line(&sw_id, &w_name, &protocol, &handle_for_out, trimmed)
+                    .await
+                {
+                    final_result_text = Some(res_text);
+                }
+            }
+            final_result_text
+        });
+
+        let sup_res =
+            tokio::time::timeout(NATIVE_TURN_TIMEOUT, supervise_child(child, stop_rx, tree)).await;
+        *handle.native_cancel.lock().unwrap() = None;
+
+        let _ = stdin_task.await;
+        let result_text = stdout_task.await.ok().flatten();
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if handle.is_turn_cancelled(expected_gen) {
+            return Ok(TurnFinish::Cancelled);
+        }
+
+        let status = match sup_res {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => {
+                return Err(Error::Other(format!(
+                    "native worker '{}' wait error: {err}",
+                    worker.name
+                )));
+            }
+            Err(_) => {
+                let _ = stop_tx.send(true);
+                return Err(Error::Other(format!(
+                    "native worker '{}' timed out after {}s",
+                    worker.name,
+                    NATIVE_TURN_TIMEOUT.as_secs()
+                )));
+            }
+        };
+
+        let exit_code = status.code().unwrap_or(-1);
+        if exit_code != 0 {
+            let err_tail = if stderr_text.trim().is_empty() {
+                format!("{} CLI exited with code {exit_code}", worker.provider)
+            } else {
+                format!(
+                    "{} CLI exited with code {exit_code}: {}",
+                    worker.provider,
+                    truncate_chars(stderr_text.trim(), 500)
+                )
+            };
+            return Err(Error::Other(err_tail));
+        }
+
+        let reply_text = result_text.or(self
+            .extract_worker_reply_since(swarm_id, &worker.name, entries_before)
+            .await);
+        Ok(TurnFinish::Completed { reply_text })
+    }
+
+    async fn apply_native_stdout_line(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        protocol: &str,
+        handle: &Arc<LiveWorkerHandle>,
+        line: &str,
+    ) -> Option<String> {
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return None;
+        };
+        let parsed = serde_json::from_str::<Value>(line).ok();
+
+        let mut new_entries: Vec<(NormalizedEntry, bool)> = Vec::new();
+        let mut updated_worker: Option<SwarmWorker> = None;
+        let mut result_text: Option<String> = None;
+
+        {
+            let mut guard = swarm_arc.lock().await;
+            let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) else {
+                return None;
+            };
+
+            match (protocol, parsed) {
+                ("native_codex", Some(val)) => {
+                    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ev_type {
+                        "thread.started" => {
+                            if let Some(tid) = val.get("thread_id").and_then(Value::as_str) {
+                                *handle.external_session_id.lock().unwrap() = Some(tid.to_string());
+                                worker.external_session_id = Some(tid.to_string());
+                                updated_worker = Some(worker.clone());
+                            }
+                        }
+                        "item.completed" | "item.updated" | "item.started" => {
+                            if let Some(item) = val.get("item") {
+                                let item_type =
+                                    item.get("type").and_then(Value::as_str).unwrap_or("");
+                                let item_id = item
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("codex-item");
+                                match item_type {
+                                    "agent_message" => {
+                                        if let Some(text) = item.get("text").and_then(Value::as_str)
+                                        {
+                                            if !text.trim().is_empty() {
+                                                let entry = push_worker_entry(
+                                                    worker,
+                                                    "message",
+                                                    None,
+                                                    Some(text.to_string()),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                new_entries.push((entry, false));
+                                                result_text = Some(text.to_string());
+                                            }
+                                        }
+                                    }
+                                    "reasoning" => {
+                                        if let Some(text) = item.get("text").and_then(Value::as_str)
+                                        {
+                                            if !text.trim().is_empty() {
+                                                let entry = push_worker_entry(
+                                                    worker,
+                                                    "thought",
+                                                    None,
+                                                    Some(text.to_string()),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                new_entries.push((entry, false));
+                                            }
+                                        }
+                                    }
+                                    "command_execution" | "file_change" | "mcp_tool_call" => {
+                                        let title = item
+                                            .get("command")
+                                            .or_else(|| item.get("tool"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(item_type)
+                                            .to_string();
+                                        let status = item
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                            .or_else(|| {
+                                                Some(if ev_type == "item.completed" {
+                                                    "completed".into()
+                                                } else {
+                                                    "in_progress".into()
+                                                })
+                                            });
+                                        let output = item
+                                            .get("aggregated_output")
+                                            .and_then(Value::as_str)
+                                            .map(|s| truncate_chars(s, 3000));
+                                        let entry = upsert_tool_call_entry(
+                                            worker,
+                                            item_id,
+                                            Some(title),
+                                            Some(item_type.into()),
+                                            status,
+                                            output,
+                                        );
+                                        new_entries.push((entry, false));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "turn.completed" => {
+                            if let Some(usage) = val.get("usage") {
+                                let input = usage
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let output = usage
+                                    .get("output_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                worker.usage = Some(WorkerUsage {
+                                    used_tokens: input + output,
+                                    context_size: None,
+                                });
+                                updated_worker = Some(worker.clone());
+                            }
+                        }
+                        "error" => {
+                            if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                                let entry = push_worker_entry(
+                                    worker,
+                                    "error",
+                                    Some("Codex Error".into()),
+                                    Some(msg.to_string()),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                new_entries.push((entry, false));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ("native_claude", Some(val)) => {
+                    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ev_type {
+                        "system" => {
+                            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
+                                handle.record_claude_session(sid.to_string());
+                                *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
+                                worker.external_session_id = Some(sid.to_string());
+                                updated_worker = Some(worker.clone());
+                            }
+                        }
+                        "assistant" => {
+                            if let Some(blocks) =
+                                val.pointer("/message/content").and_then(Value::as_array)
+                            {
+                                for block in blocks {
+                                    let btype =
+                                        block.get("type").and_then(Value::as_str).unwrap_or("");
+                                    match btype {
+                                        "thinking" => {
+                                            if let Some(t) =
+                                                block.get("thinking").and_then(Value::as_str)
+                                            {
+                                                if !t.trim().is_empty() {
+                                                    let entry = push_worker_entry(
+                                                        worker,
+                                                        "thought",
+                                                        None,
+                                                        Some(t.to_string()),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                    new_entries.push((entry, false));
+                                                }
+                                            }
+                                        }
+                                        "text" => {
+                                            if let Some(t) =
+                                                block.get("text").and_then(Value::as_str)
+                                            {
+                                                if !t.trim().is_empty() {
+                                                    let entry = push_worker_entry(
+                                                        worker,
+                                                        "message",
+                                                        None,
+                                                        Some(t.to_string()),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                    new_entries.push((entry, false));
+                                                    result_text = Some(t.to_string());
+                                                }
+                                            }
+                                        }
+                                        "tool_use" => {
+                                            let tid = block
+                                                .get("id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool");
+                                            let name = block
+                                                .get("name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool")
+                                                .to_string();
+                                            let input_str = block.get("input").map(|v| {
+                                                truncate_chars(
+                                                    &serde_json::to_string(v).unwrap_or_default(),
+                                                    2000,
+                                                )
+                                            });
+                                            let entry = upsert_tool_call_entry(
+                                                worker,
+                                                tid,
+                                                Some(name),
+                                                Some("tool".into()),
+                                                Some("in_progress".into()),
+                                                input_str,
+                                            );
+                                            new_entries.push((entry, false));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        "user" => {
+                            if let Some(blocks) =
+                                val.pointer("/message/content").and_then(Value::as_array)
+                            {
+                                for block in blocks {
+                                    if block.get("type").and_then(Value::as_str)
+                                        == Some("tool_result")
+                                    {
+                                        if let Some(tid) =
+                                            block.get("tool_use_id").and_then(Value::as_str)
+                                        {
+                                            let is_err = block
+                                                .get("is_error")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false);
+                                            let entry = upsert_tool_call_entry(
+                                                worker,
+                                                tid,
+                                                None,
+                                                None,
+                                                Some(if is_err {
+                                                    "failed".into()
+                                                } else {
+                                                    "completed".into()
+                                                }),
+                                                None,
+                                            );
+                                            new_entries.push((entry, false));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "result" => {
+                            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
+                                handle.record_claude_session(sid.to_string());
+                                *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
+                                worker.external_session_id = Some(sid.to_string());
+                            }
+                            if let Some(res) = val.get("result").and_then(Value::as_str) {
+                                if !res.trim().is_empty() {
+                                    result_text = Some(res.to_string());
+                                }
+                            }
+                            if let Some(usage) = val.get("usage") {
+                                let input = usage
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let output = usage
+                                    .get("output_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if input + output > 0 {
+                                    worker.usage = Some(WorkerUsage {
+                                        used_tokens: input + output,
+                                        context_size: None,
+                                    });
+                                }
+                            }
+                            updated_worker = Some(worker.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                ("native_opencode", Some(val)) => {
+                    if let Some(sid) = val
+                        .get("sessionID")
+                        .or_else(|| val.get("sessionId"))
+                        .or_else(|| val.get("session_id"))
+                        .and_then(Value::as_str)
+                    {
+                        *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
+                        worker.external_session_id = Some(sid.to_string());
+                        updated_worker = Some(worker.clone());
+                    }
+                    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(text) = val
+                        .pointer("/part/text")
+                        .or_else(|| val.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        if !text.trim().is_empty() {
+                            let kind = if ev_type.contains("reason") || ev_type.contains("think") {
+                                "thought"
+                            } else {
+                                "message"
+                            };
+                            let (entry, append) = append_or_push_text_entry(worker, kind, text);
+                            new_entries.push((entry, append));
+                            if kind == "message" {
+                                result_text = Some(text.to_string());
+                            }
+                        }
+                    } else if ev_type == "tool_use" || ev_type == "tool" {
+                        let tid = val
+                            .pointer("/part/callID")
+                            .or_else(|| val.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("opencode-tool");
+                        let title = val
+                            .pointer("/part/tool")
+                            .or_else(|| val.get("tool"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let entry = upsert_tool_call_entry(
+                            worker,
+                            tid,
+                            Some(title),
+                            Some("tool".into()),
+                            Some("completed".into()),
+                            None,
+                        );
+                        new_entries.push((entry, false));
+                    }
+                }
+                (_, None) => {
+                    // Fallback for plain text stdout lines from native CLIs.
+                    let (entry, append) =
+                        append_or_push_text_entry(worker, "message", &format!("{line}\n"));
+                    new_entries.push((entry, append));
+                }
+                _ => {}
+            }
+
+            if !new_entries.is_empty() || updated_worker.is_some() {
+                worker.updated_at = now_rfc3339();
+                let _ = self.disk_write_swarm(&mut guard);
+            }
+        }
+
+        for (entry, append) in new_entries {
+            self.emit(CollabEvent::WorkerEntry {
+                swarm_id: swarm_id.to_string(),
+                worker_name: worker_name.to_string(),
+                entry,
+                append,
+            });
+        }
+        if let Some(worker) = updated_worker {
+            self.emit(CollabEvent::WorkerUpdated {
+                swarm_id: swarm_id.to_string(),
+                worker,
+            });
+        }
+        result_text
+    }
+
+    async fn update_worker_session_meta(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        external_session_id: Option<String>,
+        config_options: Vec<WorkerConfigOption>,
+    ) {
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return;
+        };
+        let updated = {
+            let mut guard = swarm_arc.lock().await;
+            let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) else {
+                return;
+            };
+            if let Some(sid) = external_session_id {
+                worker.external_session_id = Some(sid);
+            }
+            if !config_options.is_empty() {
+                for opt in &config_options {
+                    apply_config_field_to_worker(worker, &opt.id, &opt.current_value);
+                }
+                worker.config_options = config_options;
+            }
+            worker.updated_at = now_rfc3339();
+            let w_clone = worker.clone();
+            let _ = self.disk_write_swarm(&mut guard);
+            w_clone
+        };
+        self.emit(CollabEvent::WorkerUpdated {
+            swarm_id: swarm_id.to_string(),
+            worker: updated,
+        });
+    }
+
+    async fn worker_entry_count(&self, swarm_id: &str, worker_name: &str) -> usize {
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return 0;
+        };
+        let guard = swarm_arc.lock().await;
+        guard
+            .workers
+            .iter()
+            .find(|w| w.name == worker_name)
+            .map_or(0, |w| w.entries.len())
+    }
+
+    async fn extract_worker_reply_since(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        entries_before: usize,
+    ) -> Option<String> {
+        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
+            return None;
+        };
+        let guard = swarm_arc.lock().await;
+        let worker = guard.workers.iter().find(|w| w.name == worker_name)?;
+        let slice = if entries_before <= worker.entries.len() {
+            &worker.entries[entries_before..]
+        } else {
+            &worker.entries[..]
+        };
+        let texts: Vec<&str> = slice
+            .iter()
+            .filter(|e| e.kind == "message")
+            .filter_map(|e| e.text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if texts.is_empty() {
+            None
+        } else {
+            Some(texts.join("\n"))
+        }
+    }
+}
+
+enum TurnFinish {
+    Completed { reply_text: Option<String> },
+    Cancelled,
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Helpers
+// ---------------------------------------------------------------------------
+
+fn automatic_permission(policy: &str, write_allowed: bool, kind: Option<&str>) -> Option<bool> {
+    let read_only = matches!(kind, Some("read" | "search" | "think"));
+    if !read_only && (!write_allowed || policy == "read_only") {
+        Some(false)
+    } else if matches!(policy, "auto_allow" | "read_only") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+async fn teardown_worker_handle(handle: Arc<LiveWorkerHandle>, worker_cwd: &str) {
+    handle.closed.store(true, Ordering::SeqCst);
+    handle.mark_cancelled();
+    handle.signal_native_cancel();
+
+    if let Some(acp) = handle.take_acp() {
+        let _ = acp.client.session_cancel(&acp.session_id);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1000),
+            acp.client.session_close(&acp.session_id),
+        )
+        .await;
+        acp.abort_pumps();
+        // Wait briefly for any in-flight `session_prompt` to unwind so we can run graceful `shutdown()`.
+        let _ = tokio::time::timeout(Duration::from_millis(600), handle.turn_lock.lock()).await;
+        match Arc::try_unwrap(acp) {
+            Ok(live) => match Arc::try_unwrap(live.client) {
+                Ok(client) => client.shutdown().await,
+                Err(client) => client.terminate_now(),
+            },
+            Err(acp) => acp.client.terminate_now(),
+        }
+    }
+
+    if !worker_cwd.is_empty() {
+        handle.cleanup_claude_sessions(worker_cwd);
+    }
+}
+
+async fn apply_requested_acp_options(
+    client: &AcpClient,
+    session_id: &str,
+    worker: &SwarmWorker,
+    mut current: Vec<WorkerConfigOption>,
+) -> Vec<WorkerConfigOption> {
+    let pairs: [(&str, Option<&str>); 3] = [
+        ("model", worker.model.as_deref()),
+        ("thought_level", worker.thought_level.as_deref()),
+        ("mode", worker.mode.as_deref()),
+    ];
+    for (config_id, desired) in pairs {
+        let Some(val) = desired.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let target_id = current
+            .iter()
+            .find(|o| o.id == config_id || o.category.as_deref() == Some(config_id))
+            .map(|o| o.id.clone())
+            .unwrap_or_else(|| config_id.to_string());
+        match client
+            .session_set_config_option(session_id, &target_id, val)
+            .await
+        {
+            Ok(updated) if !updated.is_empty() => current = updated,
+            Ok(_) => {
+                if let Some(opt) = current.iter_mut().find(|o| o.id == target_id) {
+                    opt.current_value = val.to_string();
+                }
+            }
+            Err(err) => {
+                debug!("optional ACP set_config_option({target_id}={val}) skipped: {err}");
+            }
+        }
+    }
+    current
+}
+
+fn apply_config_field_to_worker(worker: &mut SwarmWorker, config_id: &str, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match config_id {
+        "model" => worker.model = Some(trimmed.to_string()),
+        "thought_level" | "thoughtLevel" | "reasoning_effort" | "effort" => {
+            worker.thought_level = Some(trimmed.to_string())
+        }
+        "mode" => worker.mode = Some(trimmed.to_string()),
+        _ => {}
+    }
+}
+
+fn append_or_push_text_entry(
+    worker: &mut SwarmWorker,
+    kind: &str,
+    delta: &str,
+) -> (NormalizedEntry, bool) {
+    if let Some(last) = worker.entries.last_mut() {
+        if last.kind == kind {
+            let existing = last.text.get_or_insert_with(String::new);
+            if existing.len() < MAX_ENTRY_TEXT_CHARS {
+                existing.push_str(delta);
+            }
+            let delta_entry = NormalizedEntry {
+                id: last.id.clone(),
+                seq: last.seq,
+                kind: kind.to_string(),
+                title: None,
+                text: Some(delta.to_string()),
+                tool_call_id: None,
+                tool_kind: None,
+                tool_status: None,
+                diff_path: None,
+                old_text: None,
+                new_text: None,
+                created_at: last.created_at.clone(),
+            };
+            return (delta_entry, true);
+        }
+    }
+    let entry = push_worker_entry(
+        worker,
+        kind,
+        None,
+        Some(truncate_chars(delta, MAX_ENTRY_TEXT_CHARS)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    (entry, false)
+}
+
+fn upsert_tool_call_entry(
+    worker: &mut SwarmWorker,
+    tool_call_id: &str,
+    title: Option<String>,
+    tool_kind: Option<String>,
+    status: Option<String>,
+    text: Option<String>,
+) -> NormalizedEntry {
+    if !tool_call_id.is_empty() {
+        if let Some(existing) = worker
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.kind == "tool_call" && e.tool_call_id.as_deref() == Some(tool_call_id))
+        {
+            if let Some(t) = title {
+                existing.title = Some(t);
+            }
+            if let Some(k) = tool_kind {
+                existing.tool_kind = Some(k);
+            }
+            if let Some(s) = status {
+                existing.tool_status = Some(s);
+            }
+            if let Some(txt) = text {
+                existing.text = Some(truncate_chars(&txt, 8000));
+            }
+            return existing.clone();
+        }
+    }
+    let id = if tool_call_id.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        format!("tc-{tool_call_id}")
+    };
+    let next_seq = worker.entries.last().map_or(1, |e| e.seq + 1);
+    let entry = NormalizedEntry {
+        id,
+        seq: next_seq,
+        kind: "tool_call".into(),
+        title: title.or_else(|| Some(tool_call_id.to_string())),
+        text: text.map(|s| truncate_chars(&s, 8000)),
+        tool_call_id: if tool_call_id.is_empty() {
+            None
+        } else {
+            Some(tool_call_id.to_string())
+        },
+        tool_kind,
+        tool_status: status,
+        diff_path: None,
+        old_text: None,
+        new_text: None,
+        created_at: now_rfc3339(),
+    };
+    worker.entries.push(entry.clone());
+    trim_worker_entries(worker);
+    entry
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_worker_entry(
+    worker: &mut SwarmWorker,
+    kind: &str,
+    title: Option<String>,
+    text: Option<String>,
+    tool_call_id: Option<String>,
+    tool_kind: Option<String>,
+    tool_status: Option<String>,
+    diff_path: Option<String>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+) -> NormalizedEntry {
+    let next_seq = worker.entries.last().map_or(1, |e| e.seq + 1);
+    let entry = NormalizedEntry {
+        id: Uuid::new_v4().to_string(),
+        seq: next_seq,
+        kind: kind.to_string(),
+        title,
+        text,
+        tool_call_id,
+        tool_kind,
+        tool_status,
+        diff_path,
+        old_text,
+        new_text,
+        created_at: now_rfc3339(),
+    };
+    worker.entries.push(entry.clone());
+    trim_worker_entries(worker);
+    entry
+}
+
+fn trim_worker_entries(worker: &mut SwarmWorker) {
+    if worker.entries.len() > MAX_WORKER_ENTRIES {
+        let excess = worker.entries.len() - MAX_WORKER_ENTRIES;
+        worker.entries.drain(0..excess);
+    }
+}
+
+fn build_worker_system_contract(
+    swarm_id: &str,
+    title: &str,
+    goal: &str,
+    worker: &SwarmWorker,
+    has_board_mcp: bool,
+) -> String {
+    let allowed = if worker.allowed_paths.is_empty() {
+        "(read-only)".to_string()
+    } else {
+        worker.allowed_paths.join(", ")
+    };
+    let mcp_note = if has_board_mcp {
+        "You have MCP tools `swarm_status`, `swarm_board_read`, and `swarm_board_post` to coordinate with `@coordinator` and peer workers using tags `[STATUS]`, `[RESULT]`, `[DONE]`, `[QUESTION]`, `[CHALLENGE]`, `[DECISION]`. Do NOT attempt to spawn sub-workers."
+    } else {
+        "Reply concisely with concrete findings, file paths, and verification notes. You can address `@coordinator` or peer `@<worker>` and use tags `[RESULT]`, `[DONE]`, `[QUESTION]`, `[CHALLENGE]`, `[DECISION]`."
+    };
+    format!(
+        "You are worker `@{}` (role: {}) inside Claudinal Swarm \"{}\" (`{}`).\n\
+         Swarm goal: {}\n\
+         Workspace: `{}` (mode: {})\n\
+         Write allowed: {} | Allowed paths: {}\n\
+         {}\n\
+         Report failures honestly and never claim unverified results.",
+        worker.name,
+        worker.role,
+        title,
+        swarm_id,
+        goal,
+        worker.cwd,
+        worker.workspace_mode,
+        worker.write_allowed,
+        allowed,
+        mcp_note,
+    )
+}
+
+fn format_turn_prompt(contract: Option<&str>, message: &str, recent_board: &[String]) -> String {
+    let mut parts = Vec::new();
+    if let Some(header) = contract {
+        parts.push(header.to_string());
+    }
+    if !recent_board.is_empty() {
+        parts.push(format!(
+            "Recent shared board context:\n{}",
+            recent_board.join("\n")
+        ));
+    }
+    parts.push(format!("Task / Message:\n{message}"));
+    parts.join("\n\n")
+}
+
+fn summarize_workers(workers: &[SwarmWorker]) -> Vec<Value> {
+    workers
+        .iter()
+        .map(|w| {
+            json!({
+                "name": w.name,
+                "role": w.role,
+                "provider": w.provider,
+                "protocol": w.protocol,
+                "status": w.status,
+                "workspaceMode": w.workspace_mode,
+                "cwd": w.cwd,
+                "worktreeBranch": w.worktree_branch,
+                "writeAllowed": w.write_allowed,
+                "model": w.model,
+                "challengeRound": w.challenge_round,
+                "changedFilesCount": if w.workspace_mode == "worktree" { w.changed_files.len() } else { 0 },
+                "sharedWorkspaceChangedFilesCount": if w.workspace_mode == "inherit" { w.changed_files.len() } else { 0 },
+                "lastSummary": w.last_summary,
+                "updatedAt": w.updated_at
+            })
+        })
+        .collect()
+}
+
+fn summarize_swarm(swarm: &SwarmSession) -> Value {
+    json!({
+        "id": swarm.id,
+        "title": swarm.title,
+        "goal": swarm.goal,
+        "cwd": swarm.cwd,
+        "claudeSessionId": swarm.claude_session_id,
+        "mode": swarm.mode,
+        "status": swarm.status,
+        "maxWorkers": swarm.max_workers,
+        "maxChallengeRounds": swarm.max_challenge_rounds,
+        "lastSeq": swarm.last_seq,
+        "workers": summarize_workers(&swarm.workers),
+        "pendingPermissions": swarm.pending_permissions,
+        "verificationsCount": swarm.verifications.len(),
+        "updatedAt": swarm.updated_at
+    })
+}
+
+fn build_wait_payload(swarm: &SwarmSession, since_seq: u64, timed_out: bool) -> Value {
+    let new_messages: Vec<&BoardMessage> =
+        swarm.board.iter().filter(|m| m.seq > since_seq).collect();
+    json!({
+        "swarmId": swarm.id,
+        "lastSeq": swarm.last_seq,
+        "newMessages": new_messages,
+        "workersSummary": summarize_workers(&swarm.workers),
+        "pendingPermissions": swarm.pending_permissions,
+        "timedOut": timed_out
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("...<truncated>");
+    }
+    out
+}
+
+async fn read_bounded_ndjson_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let count = end.map_or(chunk.len(), |n| n + 1);
+        if buf.len() + count > limit {
+            return Err(Error::Other("broker line exceeded frame limit".into()));
+        }
+        buf.extend_from_slice(&chunk[..count]);
+        reader.consume(count);
+        if end.is_some() {
+            break;
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+struct ShellOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
+
+async fn supervise_child(
+    mut child: tokio::process::Child,
+    mut stop: watch::Receiver<bool>,
+    tree: ProcessTree,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut tree = Some(tree);
+    let status = tokio::select! {
+        biased;
+        status = child.wait() => status,
+        _ = stop.changed() => {
+            match tokio::time::timeout(Duration::from_millis(50), child.wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    drop(tree.take());
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            }
+        }
+    };
+    drop(tree.take());
+    status
+}
+
+async fn run_supervised_shell(command: &str, cwd: &str, timeout: Duration) -> Result<ShellOutput> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-lc").arg(command);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    hide_tokio_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| Error::Other(format!("run swarm verification: {err}")))?;
+    let tree = ProcessTree::attach(&child)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            use tokio::io::AsyncReadExt;
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            use tokio::io::AsyncReadExt;
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let wait_res = tokio::time::timeout(timeout, supervise_child(child, stop_rx, tree)).await;
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return Err(Error::Other(format!("verification wait failed: {err}")));
+        }
+        Err(_) => {
+            let _ = stop_tx.send(true);
+            return Err(Error::Other(format!(
+                "verification command timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+    };
+
+    let stdout_str = out_task.await.unwrap_or_default();
+    let stderr_str = err_task.await.unwrap_or_default();
+    Ok(ShellOutput {
+        stdout: stdout_str,
+        stderr: stderr_str,
+        exit_code: status.code().unwrap_or(-1),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Integration Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::types::CustomAcpProviderConfig;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mock_acp_settings(provider_id: &str, mode: &str) -> CollabRuntimeSettings {
+        let mut env = HashMap::new();
+        env.insert("CLAUDINAL_MOCK_ACP_MODE".into(), mode.into());
+        let mut settings = CollabRuntimeSettings::default();
+        settings.enabled = true;
+        settings.default_provider = provider_id.into();
+        settings.enabled_providers = vec![provider_id.into()];
+        settings.custom_acp_providers = vec![CustomAcpProviderConfig {
+            id: provider_id.into(),
+            label: format!("Mock ACP ({mode})"),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env,
+            responsibility_scope: "test".into(),
+            enabled: true,
+        }];
+        settings
+    }
+
+    async fn wait_worker_status(
+        broker: &CollabBroker,
+        swarm_id: &str,
+        worker_name: &str,
+        expected: &[&str],
+    ) -> SwarmSession {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let swarm = broker.read_swarm(swarm_id).await.unwrap();
+            if let Some(w) = swarm.workers.iter().find(|w| w.name == worker_name) {
+                if expected.contains(&w.status.as_str()) {
+                    return swarm;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for worker '{worker_name}' to reach {expected:?}; current={:?}",
+                swarm
+                    .workers
+                    .iter()
+                    .find(|w| w.name == worker_name)
+                    .map(|w| (&w.status, &w.last_summary))
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn tcp_call(url: &str, payload: Value) -> Value {
+        let stream = TcpStream::connect(url).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut line = serde_json::to_vec(&payload).unwrap();
+        line.push(b'\n');
+        write_half.write_all(&line).await.unwrap();
+        write_half.flush().await.unwrap();
+        let mut reader = BufReader::new(read_half);
+        let resp_line = read_bounded_ndjson_line(&mut reader, MAX_BROKER_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&resp_line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn broker_parallel_acp_workers_board_wake_challenge_breaker_and_delete() {
+        let tmp = TempDir::new("claudinal-broker-parallel");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let mut events_rx = broker.subscribe_events();
+
+        let settings = mock_acp_settings("mock-acp", "normal");
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Parallel Review".into(),
+                goal: "Review broker design".into(),
+                claude_session_id: Some("sess-1".into()),
+                mode: Some("discussion".into()),
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // Spawn 2 ACP workers concurrently without blocking add_worker!
+        let (r1, r2) = tokio::join!(
+            broker.add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "reviewer-1".into(),
+                    role: "Code Reviewer".into(),
+                    provider: "mock-acp".into(),
+                    brief: "Inspect module A".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("ask_user".into()),
+                    model: Some("gemini-4-neon".into()),
+                    thought_level: None,
+                    mode: Some("plan".into()),
+                    clear_on_new_task: Some(false),
+                },
+                None
+            ),
+            broker.add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "reviewer-2".into(),
+                    role: "Security Auditor".into(),
+                    provider: "mock-acp".into(),
+                    brief: "Inspect module B".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: Some(false),
+                },
+                None
+            ),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        // Wait for both workers to finish their initial turn and become idle.
+        wait_worker_status(&broker, &swarm.id, "reviewer-1", &["idle"]).await;
+        let state = wait_worker_status(&broker, &swarm.id, "reviewer-2", &["idle"]).await;
+
+        assert_eq!(state.workers.len(), 2);
+        // Each worker streamed thought + message + tool_call + diff + usage and posted [RESULT] on board.
+        for w in &state.workers {
+            assert_eq!(w.external_session_id.as_deref(), Some("mock-sess-1"));
+            assert!(w.entries.iter().any(|e| e.kind == "thought"));
+            assert!(w
+                .entries
+                .iter()
+                .any(|e| e.kind == "message"
+                    && e.text.as_deref().unwrap_or("").contains("hello world")));
+            assert!(w
+                .entries
+                .iter()
+                .any(|e| e.kind == "tool_call" && e.tool_status.as_deref() == Some("completed")));
+            assert!(w
+                .entries
+                .iter()
+                .any(|e| e.kind == "diff" && e.diff_path.as_deref() == Some("src/main.rs")));
+            assert_eq!(w.usage.as_ref().map(|u| u.used_tokens), Some(1234));
+        }
+        assert!(state
+            .board
+            .iter()
+            .any(|m| m.author == "reviewer-1" && m.tags.contains(&"RESULT".to_string())));
+        assert!(state
+            .board
+            .iter()
+            .any(|m| m.author == "reviewer-2" && m.tags.contains(&"RESULT".to_string())));
+
+        // Challenge circuit breaker: max_challenge_rounds = 2.
+        broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "reviewer-1".into(),
+                message: "Challenge round 1".into(),
+                challenge: Some(true),
+            })
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "reviewer-1", &["idle"]).await;
+
+        broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "reviewer-1".into(),
+                message: "Challenge round 2".into(),
+                challenge: Some(true),
+            })
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "reviewer-1", &["idle"]).await;
+
+        // Round 3 MUST trip circuit breaker cleanly!
+        let err = broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "reviewer-1".into(),
+                message: "Challenge round 3".into(),
+                challenge: Some(true),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("熔断"));
+
+        // Verify wait_for_board wakes up immediately on new board post (zero polling!).
+        let before_seq = broker.read_swarm(&swarm.id).await.unwrap().last_seq;
+        let broker_for_wait = broker.clone();
+        let sw_id_wait = swarm.id.clone();
+        let wait_task = tokio::spawn(async move {
+            broker_for_wait
+                .wait_for_board(&sw_id_wait, before_seq, 10)
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        broker
+            .post_board(CollabPostBoardRequest {
+                swarm_id: swarm.id.clone(),
+                author: Some("user".into()),
+                text: "@reviewer-2 [QUESTION] Any security findings?".into(),
+                reply_to_seq: None,
+                wake_mentions: Some(true),
+            })
+            .await
+            .unwrap();
+        let waited = tokio::time::timeout(Duration::from_secs(5), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waited["timedOut"], json!(false));
+        assert!(waited["lastSeq"].as_u64().unwrap() > before_seq);
+
+        // Wait for @mention-woken reviewer-2 to finish and post another result!
+        wait_worker_status(&broker, &swarm.id, "reviewer-2", &["idle"]).await;
+
+        // Close worker-1 cleanly.
+        let after_close = broker
+            .close_worker(&swarm.id, "reviewer-1", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_close
+                .workers
+                .iter()
+                .find(|w| w.name == "reviewer-1")
+                .unwrap()
+                .status,
+            "closed"
+        );
+
+        // Delete swarm cleans up state & emits SwarmDeleted.
+        assert!(broker
+            .delete_swarm(&swarm.id, false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(broker.list_swarms(None).await.unwrap().is_empty());
+
+        let mut saw_deleted = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, CollabEvent::SwarmDeleted { ref swarm_id } if swarm_id == &swarm.id) {
+                saw_deleted = true;
+            }
+        }
+        assert!(saw_deleted);
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_permission_request_resolve_and_cancel_without_deadlock() {
+        let tmp = TempDir::new("claudinal-broker-perm");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        // Part 1: permission_approve + resolve_permission completes cleanly.
+        let mut settings = mock_acp_settings("perm-approve", "permission_approve");
+        settings
+            .enabled_providers
+            .extend(["perm-cancel".into(), "auth-err".into()]);
+        settings.custom_acp_providers.push(CustomAcpProviderConfig {
+            id: "perm-cancel".into(),
+            label: "Mock Cancel".into(),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env: HashMap::from([("CLAUDINAL_MOCK_ACP_MODE".into(), "permission_cancel".into())]),
+            responsibility_scope: "test".into(),
+            enabled: true,
+        });
+        settings.custom_acp_providers.push(CustomAcpProviderConfig {
+            id: "auth-err".into(),
+            label: "Mock Auth".into(),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env: HashMap::from([("CLAUDINAL_MOCK_ACP_MODE".into(), "auth_error".into())]),
+            responsibility_scope: "test".into(),
+            enabled: true,
+        });
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Perm Test".into(),
+                goal: "Test permissions & cancel".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(3),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "approver".into(),
+                    role: "Builder".into(),
+                    provider: "perm-approve".into(),
+                    brief: "Run command".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(true),
+                    allowed_paths: Some(vec![".".into()]),
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let waiting =
+            wait_worker_status(&broker, &swarm.id, "approver", &["waiting_permission"]).await;
+        assert_eq!(waiting.pending_permissions.len(), 1);
+        let req_id = waiting.pending_permissions[0].id.clone();
+
+        broker
+            .resolve_permission(&swarm.id, &req_id, Some("allow_once"), false)
+            .await
+            .unwrap();
+        let done = wait_worker_status(&broker, &swarm.id, "approver", &["idle"]).await;
+        assert!(done.pending_permissions.is_empty());
+
+        // Part 2: cancel_worker with pending permission MUST NOT deadlock!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "canceller".into(),
+                    role: "Builder".into(),
+                    provider: "perm-cancel".into(),
+                    brief: "Cancel while awaiting permission".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(true),
+                    allowed_paths: Some(vec![".".into()]),
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "canceller", &["waiting_permission"]).await;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            broker.cancel_worker(&swarm.id, "canceller"),
+        )
+        .await
+        .expect("cancel_worker must not deadlock")
+        .unwrap();
+        assert_eq!(
+            cancelled
+                .workers
+                .iter()
+                .find(|w| w.name == "canceller")
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        assert!(cancelled.pending_permissions.is_empty());
+
+        // Part 3: `-32000` auth required surfaces `auth_required` status + entry.
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "unauthed".into(),
+                    role: "Reviewer".into(),
+                    provider: "auth-err".into(),
+                    brief: "Needs auth".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let auth_state =
+            wait_worker_status(&broker, &swarm.id, "unauthed", &["auth_required"]).await;
+        let unauthed = auth_state
+            .workers
+            .iter()
+            .find(|w| w.name == "unauthed")
+            .unwrap();
+        assert!(unauthed.entries.iter().any(|e| e.kind == "auth_required"));
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_tcp_auth_and_worker_role_max_depth_enforcement() {
+        let tmp = TempDir::new("claudinal-broker-tcp");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let settings = mock_acp_settings("mock-acp", "normal");
+
+        let coord_env = broker
+            .coordinator_env(
+                &work_dir.display().to_string(),
+                Some("rt-1".into()),
+                Some(settings.clone()),
+            )
+            .await
+            .unwrap();
+        let url = coord_env["CLAUDINAL_COLLAB_BROKER_URL"].clone();
+        let coord_token = coord_env["CLAUDINAL_COLLAB_BROKER_TOKEN"].clone();
+
+        // 1) Invalid token is rejected.
+        let unauth = tcp_call(
+            &url,
+            json!({ "token": "bad-token", "action": "swarm_status", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(unauth["ok"], json!(false));
+        assert!(unauth["error"].as_str().unwrap().contains("unauthorized"));
+
+        // 2) Coordinator token creates a swarm.
+        let created = tcp_call(
+            &url,
+            json!({
+                "token": coord_token,
+                "action": "swarm_create",
+                "arguments": {
+                    "title": "TCP Swarm",
+                    "goal": "Test MaxDepth=1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created["ok"], json!(true), "created={created}");
+        let swarm_id = created["result"]["id"].as_str().unwrap().to_string();
+
+        // 3) Mint a worker token scoped to that swarm.
+        let worker_env = broker
+            .mint_worker_env(
+                &swarm_id,
+                "auditor",
+                &work_dir.display().to_string(),
+                &settings,
+            )
+            .await
+            .unwrap();
+        let worker_token = worker_env["CLAUDINAL_COLLAB_BROKER_TOKEN"].clone();
+
+        // 4) Worker token CANNOT call `swarm_add_worker` or `swarm_create` (MaxDepth = 1!).
+        let forbidden_add = tcp_call(
+            &url,
+            json!({
+                "token": worker_token,
+                "action": "swarm_add_worker",
+                "arguments": {
+                    "swarmId": swarm_id,
+                    "name": "sub-worker",
+                    "role": "Sneaky",
+                    "provider": "mock-acp",
+                    "brief": "Escape!"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(forbidden_add["ok"], json!(false));
+        assert!(forbidden_add["error"]
+            .as_str()
+            .unwrap()
+            .contains("MaxDepth=1"));
+
+        // 5) Worker token CAN post to its own swarm's board, and author is forced to "auditor" (anti-spoofing!).
+        let posted = tcp_call(
+            &url,
+            json!({
+                "token": worker_token,
+                "action": "swarm_board_post",
+                "arguments": {
+                    "swarmId": swarm_id,
+                    "author": "coordinator",
+                    "text": "@coordinator [DONE] Audit complete"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(posted["ok"], json!(true), "posted={posted}");
+        assert_eq!(posted["result"]["author"], json!("auditor"));
+        assert_eq!(posted["result"]["seq"], json!(1));
+
+        // 6) Worker token CAN read its own board, but CANNOT read a different swarm's board.
+        let read_ok = tcp_call(
+            &url,
+            json!({
+                "token": worker_token,
+                "action": "swarm_board_read",
+                "arguments": { "sinceSeq": 0 }
+            }),
+        )
+        .await;
+        assert_eq!(read_ok["ok"], json!(true));
+        assert_eq!(read_ok["result"]["messages"].as_array().unwrap().len(), 1);
+
+        let read_other = tcp_call(
+            &url,
+            json!({
+                "token": worker_token,
+                "action": "swarm_board_read",
+                "arguments": { "swarmId": "swarm-other" }
+            }),
+        )
+        .await;
+        assert_eq!(read_other["ok"], json!(false));
+        assert!(read_other["error"].as_str().unwrap().contains("forbidden"));
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_verify_swarm_runs_supervised_shell_and_posts_result() {
+        let tmp = TempDir::new("claudinal-broker-verify");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Verify Test".into(),
+                goal: "Run echo".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: None,
+                max_challenge_rounds: None,
+                settings: None,
+            })
+            .await
+            .unwrap();
+
+        let verified = broker
+            .verify_swarm(CollabVerifySwarmRequest {
+                swarm_id: swarm.id.clone(),
+                command: "echo swarm-verify-ok".into(),
+                cwd: None,
+                worker_name: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(verified.verifications.len(), 1);
+        assert_eq!(verified.verifications[0].exit_code, 0);
+        assert!(verified.verifications[0]
+            .stdout_preview
+            .contains("swarm-verify-ok"));
+        assert!(verified
+            .board
+            .iter()
+            .any(|m| m.tags.contains(&"RESULT".to_string())));
+
+        broker.shutdown().await;
+    }
+
+    #[test]
+    fn readonly_worker_cannot_auto_approve_writes_or_unclassified_tools() {
+        for kind in [
+            Some("edit"),
+            Some("delete"),
+            Some("move"),
+            Some("execute"),
+            Some("other"),
+            None,
+        ] {
+            assert_eq!(automatic_permission("auto_allow", false, kind), Some(false));
+            assert_eq!(automatic_permission("read_only", true, kind), Some(false));
+        }
+        assert_eq!(
+            automatic_permission("auto_allow", false, Some("read")),
+            Some(true)
+        );
+        assert_eq!(automatic_permission("ask_user", true, Some("edit")), None);
+    }
+
+    #[tokio::test]
+    async fn broker_set_worker_config_and_auto_allow_and_read_only_policies() {
+        let tmp = TempDir::new("claudinal-broker-policies");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let settings = mock_acp_settings("perm-mock", "permission_approve");
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Policy Test".into(),
+                goal: "Test auto_allow, read_only, and set_worker_config".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // auto_allow worker should finish turn without ever stalling on pending_permissions!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "auto-builder".into(),
+                    role: "Builder".into(),
+                    provider: "perm-mock".into(),
+                    brief: "Run command automatically".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(true),
+                    allowed_paths: Some(vec![".".into()]),
+                    permission_policy: Some("auto_allow".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_auto = wait_worker_status(&broker, &swarm.id, "auto-builder", &["idle"]).await;
+        assert!(after_auto.pending_permissions.is_empty());
+
+        // set_worker_config switches mode live via ACP `session/set_config_option`.
+        let updated = broker
+            .set_worker_config(&swarm.id, "auto-builder", "mode", "plan")
+            .await
+            .unwrap();
+        let w = updated
+            .workers
+            .iter()
+            .find(|w| w.name == "auto-builder")
+            .unwrap();
+        assert_eq!(w.mode.as_deref(), Some("plan"));
+        assert!(w
+            .config_options
+            .iter()
+            .any(|opt| opt.id == "mode" && opt.current_value == "plan"));
+
+        // read_only worker auto-rejects mutating `execute` permission and completes without stalling!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "ro-auditor".into(),
+                    role: "Auditor".into(),
+                    provider: "perm-mock".into(),
+                    brief: "Attempt execute under read_only".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_ro = wait_worker_status(&broker, &swarm.id, "ro-auditor", &["idle"]).await;
+        assert!(after_ro.pending_permissions.is_empty());
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_worktree_worker_and_session_cascade_delete() {
+        let tmp = TempDir::new("claudinal-broker-worktree");
+        let repo = tmp.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&repo).args(args);
+            crate::child_process::hide_std_window(&mut cmd);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@claudinal.local"]);
+        run_git(&["config", "user.name", "Claudinal Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let settings = mock_acp_settings("mock-acp", "normal");
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: repo.display().to_string(),
+                title: "Worktree Test".into(),
+                goal: "Test isolated worktree lifecycle".into(),
+                claude_session_id: Some("claude-sess-cascade".into()),
+                mode: Some("parallel_write".into()),
+                max_workers: Some(4),
+                max_challenge_rounds: Some(3),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        let mut request = CollabAddWorkerRequest {
+            swarm_id: swarm.id.clone(),
+            name: "wt-coder".into(),
+            role: "Coder".into(),
+            provider: "mock-acp".into(),
+            brief: "Work in isolated worktree".into(),
+            workspace_mode: Some("worktree".into()),
+            write_allowed: Some(true),
+            allowed_paths: Some(vec!["../outside".into()]),
+            permission_policy: Some("auto_allow".into()),
+            model: None,
+            thought_level: None,
+            mode: None,
+            clear_on_new_task: None,
+        };
+        let error = broker.add_worker(request.clone(), None).await.unwrap_err();
+        assert!(error.to_string().contains("outside workspace"));
+        request.allowed_paths = Some(vec![".".into()]);
+        broker.add_worker(request, None).await.unwrap();
+
+        let state = wait_worker_status(&broker, &swarm.id, "wt-coder", &["idle"]).await;
+        let worker = state.workers.iter().find(|w| w.name == "wt-coder").unwrap();
+        assert_eq!(worker.workspace_mode, "worktree");
+        assert!(worker
+            .worktree_branch
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("claudinal/swarm-"));
+        let wt_path = PathBuf::from(&worker.cwd);
+        assert!(wt_path.is_dir());
+        assert_ne!(wt_path, repo);
+
+        // Session deletion cascades to swarm deletion AND cleans up the worktree directory!
+        let deleted = broker
+            .delete_swarms_for_session(&repo.display().to_string(), "claude-sess-cascade")
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(!wt_path.exists());
+        assert!(broker.list_swarms(None).await.unwrap().is_empty());
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_stage3_regression_prompt_auth_teardown_perm_swarm_guard_and_shutdown_sync() {
+        let tmp = TempDir::new("claudinal-broker-stage3");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let mut settings = mock_acp_settings("prompt-auth", "prompt_auth_error");
+        settings.enabled_providers.push("perm-block".into());
+        settings.custom_acp_providers.push(CustomAcpProviderConfig {
+            id: "perm-block".into(),
+            label: "Mock Perm Block".into(),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env: HashMap::from([(
+                "CLAUDINAL_MOCK_ACP_MODE".into(),
+                "permission_approve".into(),
+            )]),
+            responsibility_scope: "test".into(),
+            enabled: true,
+        });
+
+        let swarm1 = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Swarm 1".into(),
+                goal: "Regression test".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings.clone()),
+            })
+            .await
+            .unwrap();
+        let swarm2 = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Swarm 2".into(),
+                goal: "Other swarm".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // 1) AuthRequired (-32000) during `session/prompt` MUST evict cached ACP session so retry respawns cleanly.
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm1.id.clone(),
+                    name: "reauth-worker".into(),
+                    role: "Reviewer".into(),
+                    provider: "prompt-auth".into(),
+                    brief: "Trigger prompt auth error".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm1.id, "reauth-worker", &["auth_required"]).await;
+        let cached_acp = broker
+            .inner
+            .live_workers
+            .get(&(swarm1.id.clone(), "reauth-worker".into()))
+            .and_then(|h| h.current_acp());
+        assert!(
+            cached_acp.is_none(),
+            "stale unauthenticated ACP session must be evicted after -32000 on session/prompt"
+        );
+
+        // 2) resolve_permission with wrong swarmId MUST NOT evict the real pending permission!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm1.id.clone(),
+                    name: "perm-guard".into(),
+                    role: "Builder".into(),
+                    provider: "perm-block".into(),
+                    brief: "Wait for permission".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(true),
+                    allowed_paths: Some(vec![".".into()]),
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let waiting =
+            wait_worker_status(&broker, &swarm1.id, "perm-guard", &["waiting_permission"]).await;
+        let req_id = waiting.pending_permissions[0].id.clone();
+
+        // Wrong swarmId fails WITHOUT deleting pending permission.
+        assert!(broker
+            .resolve_permission(&swarm2.id, &req_id, Some("allow_once"), false)
+            .await
+            .is_err());
+        assert!(broker.inner.pending_permissions.contains_key(&req_id));
+
+        // 3) Peer post while worker is NOT idle MUST NOT burn its peer_wake_count budget!
+        let handle_before = broker
+            .inner
+            .live_workers
+            .get(&(swarm1.id.clone(), "perm-guard".into()))
+            .unwrap()
+            .value()
+            .clone();
+        assert_eq!(handle_before.peer_wake_count.load(Ordering::SeqCst), 0);
+        broker
+            .post_board(CollabPostBoardRequest {
+                swarm_id: swarm1.id.clone(),
+                author: Some("reauth-worker".into()),
+                text: "@all [STATUS] ping while perm-guard is busy".into(),
+                reply_to_seq: None,
+                wake_mentions: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle_before.peer_wake_count.load(Ordering::SeqCst),
+            0,
+            "busy/waiting worker must not burn peer_wake_count"
+        );
+
+        // 4) shutdown_sync() terminates in-flight ACP worker cleanly without hanging!
+        broker.shutdown_sync();
+        assert!(broker.inner.live_workers.is_empty());
+        assert!(broker.inner.pending_permissions.is_empty());
+    }
+}

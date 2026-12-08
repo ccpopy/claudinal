@@ -811,7 +811,7 @@ function ComposerEditor({
               {collaborationMode && (
                 <AttachmentChip
                   icon={<Bot className="size-3.5" />}
-                  label="协同模式"
+                  label="蜂群协同"
                   meta="本次发送生效"
                   onRemove={() => onCollaborationModeChange?.(false)}
                 />
@@ -962,7 +962,7 @@ function ComposerEditor({
                   }}
                 >
                   <Bot className="size-4" />
-                  <span className="flex-1">协同</span>
+                  <span className="flex-1">蜂群协同</span>
                   {collaborationMode && <Check className="size-4" />}
                 </DropdownMenuItem>
                 <DropdownMenuItem

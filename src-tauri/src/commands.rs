@@ -690,6 +690,7 @@ pub async fn spawn_session(
     app: AppHandle,
     manager: State<'_, Manager>,
     permission_bridge: State<'_, PermissionMcpBridge>,
+    collab_broker: State<'_, crate::collab::CollabBroker>,
     cwd: String,
     model: Option<String>,
     effort: Option<String>,
@@ -703,6 +704,7 @@ pub async fn spawn_session(
     collab_mcp_enabled: Option<bool>,
     collab_provider_paths: Option<std::collections::HashMap<String, String>>,
     collab_enabled_providers: Option<Vec<String>>,
+    collab_settings: Option<crate::collab::types::CollabRuntimeSettings>,
     file_checkpointing: Option<bool>,
     forward_subagent_text: Option<bool>,
     prompt_suggestions: Option<bool>,
@@ -777,20 +779,34 @@ pub async fn spawn_session(
     if let Some(config) = permission_mcp_config {
         merge_mcp_config(&mut merged_mcp_config, config);
     }
+    let mut runtime_id = runtime_id;
     if collab_mcp_enabled.unwrap_or(false) {
-        env.insert("CLAUDINAL_COLLAB_ENABLED".into(), "1".into());
+        if runtime_id.is_none() {
+            runtime_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        let mut settings = collab_settings.unwrap_or_default();
+        settings.enabled = true;
         if let Some(paths) = collab_provider_paths {
-            env.insert(
-                "CLAUDINAL_COLLAB_PROVIDER_PATHS".into(),
-                serde_json::to_string(&paths)?,
-            );
+            for (k, v) in paths {
+                if !v.trim().is_empty() {
+                    settings.provider_paths.entry(k).or_insert(v);
+                }
+            }
         }
         if let Some(providers) = collab_enabled_providers {
-            env.insert(
-                "CLAUDINAL_COLLAB_ENABLED_PROVIDERS".into(),
-                serde_json::to_string(&providers)?,
-            );
+            if !providers.is_empty() && settings.enabled_providers.is_empty() {
+                settings.enabled_providers = providers;
+            }
         }
+        let session_hint = if !fork_session.unwrap_or(false) {
+            resume_session_id.clone().or_else(|| runtime_id.clone())
+        } else {
+            runtime_id.clone()
+        };
+        let broker_env = collab_broker
+            .coordinator_env(&cwd, session_hint, Some(settings))
+            .await?;
+        env.extend(broker_env);
         merge_mcp_config(
             &mut merged_mcp_config,
             crate::collab::render_default_mcp_config()?,
@@ -4417,9 +4433,16 @@ pub async fn read_subagent_transcript_chunk(
 }
 
 #[tauri::command]
-pub async fn delete_session_jsonl(cwd: String, session_id: String) -> Result<()> {
+pub async fn delete_session_jsonl(
+    collab_broker: State<'_, crate::collab::CollabBroker>,
+    cwd: String,
+    session_id: String,
+) -> Result<()> {
     delete_jsonl_inner(&cwd, &session_id)?;
     crate::collab::store::delete_flows_for_session(&cwd, &session_id)?;
+    collab_broker
+        .delete_swarms_for_session(&cwd, &session_id)
+        .await?;
     Ok(())
 }
 
@@ -6468,54 +6491,160 @@ pub async fn auth_open_login_terminal(use_console: Option<bool>) -> Result<()> {
 #[tauri::command]
 pub async fn collab_detect_providers(
     overrides: Option<Vec<crate::collab::providers::ProviderPathOverride>>,
+    custom_acp_providers: Option<Vec<crate::collab::CustomAcpProviderConfig>>,
 ) -> Result<Vec<crate::collab::CollabProviderStatus>> {
-    crate::collab::detect_providers(overrides).await
+    crate::collab::detect_providers_with_custom(overrides, custom_acp_providers).await
 }
 
 #[tauri::command]
 pub async fn collab_detect_provider(
     provider: String,
     overrides: Option<Vec<crate::collab::providers::ProviderPathOverride>>,
+    custom_acp_providers: Option<Vec<crate::collab::CustomAcpProviderConfig>>,
 ) -> Result<crate::collab::CollabProviderStatus> {
-    crate::collab::detect_provider_by_id(provider, overrides).await
+    crate::collab::detect_provider_with_custom(provider, overrides, custom_acp_providers).await
+}
+
+#[tauri::command]
+pub async fn collab_probe_acp_provider(
+    provider: String,
+    overrides: Option<Vec<crate::collab::providers::ProviderPathOverride>>,
+    custom_acp_providers: Option<Vec<crate::collab::CustomAcpProviderConfig>>,
+) -> Result<crate::collab::CollabProviderStatus> {
+    crate::collab::probe_acp_provider_status(provider, overrides, custom_acp_providers).await
+}
+
+#[tauri::command]
+pub async fn collab_open_provider_login(
+    provider: String,
+    overrides: Option<Vec<crate::collab::providers::ProviderPathOverride>>,
+) -> Result<()> {
+    crate::collab::open_provider_login_terminal(&provider, overrides)
+}
+
+#[tauri::command]
+pub async fn collab_list_swarms(
+    broker: State<'_, crate::collab::CollabBroker>,
+    cwd: Option<String>,
+) -> Result<Vec<crate::collab::SwarmSession>> {
+    broker.list_swarms(cwd.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn collab_read_swarm(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+) -> Result<crate::collab::SwarmSession> {
+    broker.read_swarm(&swarm_id).await
+}
+
+#[tauri::command]
+pub async fn collab_create_swarm(
+    broker: State<'_, crate::collab::CollabBroker>,
+    req: crate::collab::CollabCreateSwarmRequest,
+) -> Result<crate::collab::SwarmSession> {
+    broker.create_swarm(req).await
+}
+
+#[tauri::command]
+pub async fn collab_add_worker(
+    broker: State<'_, crate::collab::CollabBroker>,
+    req: crate::collab::CollabAddWorkerRequest,
+    settings: Option<crate::collab::CollabRuntimeSettings>,
+) -> Result<crate::collab::SwarmSession> {
+    broker.add_worker(req, settings).await
+}
+
+#[tauri::command]
+pub async fn collab_send_worker(
+    broker: State<'_, crate::collab::CollabBroker>,
+    req: crate::collab::CollabSendWorkerRequest,
+) -> Result<crate::collab::SwarmSession> {
+    broker.send_to_worker(req).await
+}
+
+#[tauri::command]
+pub async fn collab_post_board(
+    broker: State<'_, crate::collab::CollabBroker>,
+    req: crate::collab::CollabPostBoardRequest,
+) -> Result<crate::collab::BoardMessage> {
+    broker.post_board(req).await
+}
+
+#[tauri::command]
+pub async fn collab_cancel_worker(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+    worker_name: String,
+) -> Result<crate::collab::SwarmSession> {
+    broker.cancel_worker(&swarm_id, &worker_name).await
+}
+
+#[tauri::command]
+pub async fn collab_close_worker(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+    worker_name: String,
+    cleanup_worktree: Option<bool>,
+) -> Result<crate::collab::SwarmSession> {
+    broker
+        .close_worker(&swarm_id, &worker_name, cleanup_worktree.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn collab_set_worker_config(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+    worker_name: String,
+    config_id: String,
+    value: String,
+) -> Result<crate::collab::SwarmSession> {
+    broker
+        .set_worker_config(&swarm_id, &worker_name, &config_id, &value)
+        .await
+}
+
+#[tauri::command]
+pub async fn collab_resolve_permission(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+    request_id: String,
+    option_id: Option<String>,
+    cancelled: Option<bool>,
+) -> Result<crate::collab::SwarmSession> {
+    broker
+        .resolve_permission(
+            &swarm_id,
+            &request_id,
+            option_id.as_deref(),
+            cancelled.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn collab_verify_swarm(
+    broker: State<'_, crate::collab::CollabBroker>,
+    req: crate::collab::CollabVerifySwarmRequest,
+) -> Result<crate::collab::SwarmSession> {
+    broker.verify_swarm(req).await
+}
+
+#[tauri::command]
+pub async fn collab_delete_swarm(
+    broker: State<'_, crate::collab::CollabBroker>,
+    swarm_id: String,
+    discard_worktrees: Option<bool>,
+) -> Result<Option<Vec<String>>> {
+    broker
+        .delete_swarm(&swarm_id, discard_worktrees.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
 pub async fn collab_list_flows(cwd: Option<String>) -> Result<Vec<crate::collab::CollabFlow>> {
     crate::collab::store::list_flows(cwd.as_deref())
-}
-
-#[tauri::command]
-pub async fn collab_read_flow(flow_id: String) -> Result<crate::collab::CollabFlow> {
-    crate::collab::store::read_flow(&flow_id)
-}
-
-#[tauri::command]
-pub async fn collab_start_flow(
-    req: crate::collab::CollabStartFlowRequest,
-) -> Result<crate::collab::CollabFlow> {
-    crate::collab::start_flow(req).await
-}
-
-#[tauri::command]
-pub async fn collab_delegate(
-    req: crate::collab::CollabDelegateRequest,
-) -> Result<crate::collab::CollabCommandResult> {
-    crate::collab::delegate(req).await
-}
-
-#[tauri::command]
-pub async fn collab_record_approval(
-    req: crate::collab::CollabApprovalRequest,
-) -> Result<crate::collab::CollabFlow> {
-    crate::collab::record_approval(req).await
-}
-
-#[tauri::command]
-pub async fn collab_run_verification(
-    req: crate::collab::CollabVerificationRequest,
-) -> Result<crate::collab::CollabCommandResult> {
-    crate::collab::run_verification(req).await
 }
 
 #[tauri::command]

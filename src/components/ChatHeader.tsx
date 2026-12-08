@@ -45,6 +45,8 @@ interface Props {
   diffCount?: number
   onShowCollabFlow?: () => void
   collabEnabled?: boolean
+  collabActiveCount?: number
+  collabAttentionCount?: number
   onShowSubagents?: () => void
   subagentCount?: number
   runningSubagentCount?: number
@@ -64,6 +66,8 @@ export function ChatHeader({
   diffCount = 0,
   onShowCollabFlow,
   collabEnabled = false,
+  collabActiveCount = 0,
+  collabAttentionCount = 0,
   onShowSubagents,
   subagentCount = 0,
   runningSubagentCount = 0
@@ -227,19 +231,36 @@ export function ChatHeader({
                   variant="ghost"
                   size="icon"
                   className="size-7 text-muted-foreground hover:text-foreground relative"
-                  aria-label="协同流程"
+                  aria-label="蜂群协同"
                   onClick={() => onShowCollabFlow()}
                 >
                   <Bot className="size-4" />
-                  {collabEnabled && (
-                    <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary" />
+                  {collabAttentionCount > 0 ? (
+                    <span className="absolute -right-1 -top-1 inline-flex size-4 items-center justify-center rounded-full bg-warn text-[12px] font-medium text-background ring-1 ring-warn/50">
+                      {collabAttentionCount > 9 ? "9+" : collabAttentionCount}
+                    </span>
+                  ) : collabActiveCount > 0 ? (
+                    <>
+                      <span className="absolute -right-1 -top-1 inline-flex size-4 items-center justify-center rounded-full bg-primary text-[12px] font-medium text-primary-foreground">
+                        {collabActiveCount > 9 ? "9+" : collabActiveCount}
+                      </span>
+                      <span className="absolute bottom-0 right-0 size-1.5 rounded-full bg-connected ring-1 ring-background animate-pulse" />
+                    </>
+                  ) : (
+                    collabEnabled && (
+                      <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary" />
+                    )
                   )}
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom">
-                {collabEnabled
-                  ? "协同流程（已启用）"
-                  : "协同流程（未启用）"}
+                {collabAttentionCount > 0
+                  ? `蜂群协同（${collabAttentionCount} 项待处理）`
+                  : collabActiveCount > 0
+                    ? `蜂群协同（${collabActiveCount} 个 Agent 运行中）`
+                    : collabEnabled
+                      ? "蜂群协同（已启用）"
+                      : "蜂群协同（未启用）"}
               </TooltipContent>
             </Tooltip>
           )}

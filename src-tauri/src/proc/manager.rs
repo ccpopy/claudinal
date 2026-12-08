@@ -703,6 +703,16 @@ impl Manager {
                                                     "record collaboration session mapping failed: {e}"
                                                 );
                                             }
+                                            if let Some(broker) = tauri::Manager::try_state::<
+                                                crate::collab::CollabBroker,
+                                            >(
+                                                &app
+                                            ) {
+                                                broker.rebind_runtime_session(
+                                                    &sid,
+                                                    claude_session_id,
+                                                );
+                                            }
                                         }
                                     }
                                     if value

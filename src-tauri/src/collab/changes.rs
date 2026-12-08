@@ -1,56 +1,75 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
 
 use crate::collab::store::FileChangeRecord;
 use crate::error::{Error, Result};
+use crate::review_snapshot::{self, ReviewSnapshotStart, ReviewState};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct FileFingerprint {
-    pub kind: String,
-    pub len: u64,
-    pub modified_ms: Option<u128>,
-    pub hash: String,
-}
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".claudinal",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".turbo",
+    "out",
+    "coverage",
+    ".playwright",
+    ".playwright-cli",
+];
 
-pub type WorkspaceSnapshot = BTreeMap<String, FileFingerprint>;
-
-pub fn capture_workspace(cwd: &str) -> Result<WorkspaceSnapshot> {
-    let root = std::fs::canonicalize(cwd).map_err(Error::from)?;
-    if !root.is_dir() {
-        return Err(Error::Other(format!("cwd not a directory: {cwd}")));
+/// Compare the two frozen boundaries of this turn, including files that were dirty at dispatch.
+pub async fn finish_turn_changes(
+    baseline: Result<ReviewSnapshotStart>,
+    allowed_paths: Option<&[String]>,
+) -> Result<(Vec<FileChangeRecord>, Option<String>)> {
+    let baseline = baseline?;
+    if baseline.state == ReviewState::Unavailable {
+        return Ok((Vec::new(), baseline.reason));
     }
-    let mut out = BTreeMap::new();
-    visit(&root, &root, &mut out)?;
-    Ok(out)
-}
-
-pub fn diff_snapshots(
-    before: &WorkspaceSnapshot,
-    after: &WorkspaceSnapshot,
-    allowed_paths: &[String],
-) -> Vec<FileChangeRecord> {
-    let mut keys = BTreeSet::new();
-    keys.extend(before.keys().cloned());
-    keys.extend(after.keys().cloned());
-
-    let mut out = Vec::new();
-    for path in keys {
-        let change_type = match (before.get(&path), after.get(&path)) {
-            (None, Some(_)) => "added",
-            (Some(_), None) => "deleted",
-            (Some(a), Some(b)) if a != b => "modified",
-            _ => continue,
-        };
-        out.push(FileChangeRecord {
-            allowed: path_allowed(&path, allowed_paths),
-            path,
-            change_type: change_type.into(),
-        });
+    let end = review_snapshot::freeze(baseline.id.clone()).await?;
+    if end.state == ReviewState::Unavailable {
+        return Ok((Vec::new(), end.reason));
     }
-    out
+    let result = review_snapshot::finish(baseline.id).await?;
+    let changes = result
+        .diff
+        .files
+        .into_iter()
+        .filter(|file| {
+            !file
+                .path
+                .split('/')
+                .any(|name| IGNORED_DIRS.contains(&name))
+        })
+        .map(|file| {
+            let lines: Vec<_> = file
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .map(String::as_str)
+                .collect();
+            FileChangeRecord {
+                allowed: allowed_paths.map(|paths| path_allowed(&file.path, paths)),
+                path: file.path,
+                change_type: match file.status.as_str() {
+                    "A" => "added",
+                    "D" => "deleted",
+                    _ => "modified",
+                }
+                .into(),
+                diff_preview: (!lines.is_empty())
+                    .then(|| crate::collab::store::preview(&lines.join("\n"))),
+            }
+        })
+        .collect();
+    Ok((changes, result.review_reason))
 }
 
 pub fn normalize_allowed_paths(cwd: &str, raw_paths: &[String]) -> Result<Vec<String>> {
@@ -87,111 +106,18 @@ pub fn normalize_allowed_paths(cwd: &str, raw_paths: &[String]) -> Result<Vec<St
     Ok(out)
 }
 
-fn visit(root: &Path, dir: &Path, out: &mut WorkspaceSnapshot) -> Result<()> {
-    for entry in std::fs::read_dir(dir).map_err(Error::from)? {
-        let entry = entry.map_err(Error::from)?;
-        let path = entry.path();
-        let name = entry.file_name();
-        // .git 是 VCS 目录，.claudinal 是 Claudinal 自身的协同 / sidecar 产物，
-        // 都不属于工作区文件，跳过避免污染快照与"越界修改"误判。
-        if name == ".git" || name == ".claudinal" {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&path).map_err(Error::from)?;
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&path).map_err(Error::from)?;
-            out.insert(
-                rel_to_slash(
-                    path.strip_prefix(root)
-                        .map_err(|_| Error::Other("failed to build relative path".into()))?,
-                ),
-                FileFingerprint {
-                    kind: "symlink".into(),
-                    len: 0,
-                    modified_ms: modified_ms(&meta),
-                    hash: hash_bytes(target.to_string_lossy().as_bytes()),
-                },
-            );
-            continue;
-        }
-        if meta.is_dir() {
-            visit(root, &path, out)?;
-            continue;
-        }
-        if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|_| Error::Other("failed to build relative path".into()))?;
-            out.insert(
-                rel_to_slash(rel),
-                FileFingerprint {
-                    kind: "file".into(),
-                    len: meta.len(),
-                    modified_ms: modified_ms(&meta),
-                    hash: hash_file(&path)?,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
-fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
+pub fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
+    let normalized = path.replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./");
     allowed_paths.iter().any(|allowed| {
-        allowed == "."
-            || path == allowed
-            || path
-                .strip_prefix(allowed)
+        let allowed_norm = allowed.replace('\\', "/");
+        let allowed_norm = allowed_norm.trim_start_matches("./").trim_end_matches('/');
+        allowed_norm == "."
+            || normalized == allowed_norm
+            || normalized
+                .strip_prefix(allowed_norm)
                 .is_some_and(|tail| tail.starts_with('/'))
     })
-}
-
-fn modified_ms(meta: &std::fs::Metadata) -> Option<u128> {
-    meta.modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis())
-}
-
-fn hash_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(Error::from)?;
-    let mut hasher = Fnv64::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf).map_err(Error::from)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(format!("{:016x}", hasher.finish()))
-}
-
-fn hash_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Fnv64::new();
-    hasher.update(bytes);
-    format!("{:016x}", hasher.finish())
-}
-
-struct Fnv64(u64);
-
-impl Fnv64 {
-    fn new() -> Self {
-        Self(0xcbf29ce484222325)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-
-    fn finish(self) -> u64 {
-        self.0
-    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

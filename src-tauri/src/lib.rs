@@ -86,6 +86,7 @@ pub fn run() {
         .manage(proc::Manager::new())
         .manage(auth::AuthLoginState::new())
         .manage(permission_mcp::PermissionMcpBridge::new())
+        .manage(collab::CollabBroker::new())
         .manage(session::WatcherState::new())
         .on_page_load(|webview, payload| {
             if webview.label() != "splash" || payload.event() != PageLoadEvent::Finished {
@@ -129,6 +130,8 @@ pub fn run() {
         })
         .setup(|app| {
             computer_use::init(app.handle().clone())?;
+            app.state::<collab::CollabBroker>()
+                .init(app.handle().clone());
             // 后台回收上次运行残留的审查快照临时目录（崩溃 / 直接关窗会泄漏）
             std::thread::spawn(commands::cleanup_stale_review_snapshots);
             Ok(())
@@ -247,12 +250,21 @@ pub fn run() {
             commands::auth_open_login_terminal,
             commands::collab_detect_providers,
             commands::collab_detect_provider,
+            commands::collab_probe_acp_provider,
+            commands::collab_open_provider_login,
+            commands::collab_list_swarms,
+            commands::collab_read_swarm,
+            commands::collab_create_swarm,
+            commands::collab_add_worker,
+            commands::collab_send_worker,
+            commands::collab_post_board,
+            commands::collab_cancel_worker,
+            commands::collab_close_worker,
+            commands::collab_set_worker_config,
+            commands::collab_resolve_permission,
+            commands::collab_verify_swarm,
+            commands::collab_delete_swarm,
             commands::collab_list_flows,
-            commands::collab_read_flow,
-            commands::collab_start_flow,
-            commands::collab_delegate,
-            commands::collab_record_approval,
-            commands::collab_run_verification,
             plugins::list_installed_plugins,
             plugins::list_marketplaces,
             plugins::list_skills,
@@ -269,6 +281,7 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 computer_use::revoke_all(app, "application_shutdown");
+                app.state::<collab::CollabBroker>().shutdown_sync();
                 app.state::<proc::Manager>().shutdown();
             }
         });
