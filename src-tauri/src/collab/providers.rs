@@ -1182,22 +1182,19 @@ mod tests {
 
     #[test]
     fn antigravity_decoy_exclusion_rejects_desktop_and_internal_shims() {
-        assert!(is_antigravity_decoy(Path::new(
-            r"C:\Users\dev\AppData\Local\Programs\Antigravity\Antigravity.exe"
-        )));
-        assert!(is_antigravity_decoy(Path::new(
-            r"C:\Program Files\Antigravity IDE\bin\antigravity-ide.cmd"
-        )));
-        assert!(is_antigravity_decoy(Path::new(
-            r"C:\Users\dev\AppData\Roaming\Antigravity\bin\agy-node.cmd"
-        )));
-        assert!(is_antigravity_decoy(Path::new(
-            r"C:\Users\dev\.gemini\antigravity\bin\agentapi.bat"
-        )));
-        assert!(!is_antigravity_decoy(Path::new(
-            r"C:\Users\dev\.gemini\bin\agy.exe"
-        )));
-        assert!(!is_antigravity_decoy(Path::new("/usr/local/bin/agy")));
+        let bin = Path::new("Antigravity").join("bin");
+        for name in [
+            "Antigravity.exe",
+            "Antigravity",
+            "antigravity-ide.cmd",
+            "agy-node.cmd",
+            "agentapi.bat",
+        ] {
+            assert!(is_antigravity_decoy(&bin.join(name)), "{name}");
+        }
+        for name in ["agy.exe", "agy"] {
+            assert!(!is_antigravity_decoy(&bin.join(name)), "{name}");
+        }
     }
 
     #[test]

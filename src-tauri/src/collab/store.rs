@@ -466,8 +466,10 @@ mod tests {
         let temp = TempDir::new("claudinal-swarm-store");
         let dir = temp.0.join("swarms");
 
-        let mut sw1 = sample_swarm("swarm-alpha", r"F:\project\demo", Some("sess-1"));
-        let mut sw2 = sample_swarm("swarm-beta", r"F:\project\other", Some("sess-2"));
+        let demo = temp.0.join("demo");
+        let other = temp.0.join("other");
+        let mut sw1 = sample_swarm("swarm-alpha", &demo.to_string_lossy(), Some("sess-1"));
+        let mut sw2 = sample_swarm("swarm-beta", &other.to_string_lossy(), Some("sess-2"));
         write_swarm_in(&dir, &mut sw1).unwrap();
         write_swarm_in(&dir, &mut sw2).unwrap();
 
@@ -495,10 +497,13 @@ mod tests {
                 .unwrap();
         assert_eq!(jsonl.lines().count(), 2);
 
-        // Cross-separator Windows-friendly CWD filtering.
-        let filtered = list_swarms_in(&dir, Some("f:/project/demo/")).unwrap();
+        let cwd = format!("{}/", demo.to_string_lossy().replace('\\', "/"));
+        let filtered = list_swarms_in(&dir, Some(&cwd)).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "swarm-alpha");
+        let different_case = temp.0.join("Demo");
+        let case_matches = list_swarms_in(&dir, Some(&different_case.to_string_lossy())).unwrap();
+        assert_eq!(case_matches.len(), usize::from(cfg!(windows)));
 
         let all = list_swarms_in(&dir, None).unwrap();
         assert_eq!(all.len(), 2);
