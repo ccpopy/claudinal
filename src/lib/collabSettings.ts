@@ -52,6 +52,9 @@ export interface CustomAcpProviderConfig {
   enabled: boolean
 }
 
+/** true uses the normal router, while /swarm explicitly requests a worker. */
+export type CollaborationMode = boolean | "swarm"
+
 export interface CollabSettings {
   settingsVersion?: number
   enabled: boolean
@@ -67,6 +70,8 @@ export interface CollabSettings {
   defaultPermissionPolicy: CollabPermissionPolicy
   maxWorkers: number
   maxChallengeRounds: number
+  /** Claude 只做调度/验收/合并，规划与编码交给 defaultProvider。 */
+  delegateExecution: boolean
 }
 
 export interface CollabRuntimeSettings {
@@ -84,6 +89,7 @@ export interface CollabRuntimeSettings {
   sessionPermissionMode?: SessionPermissionMode | null
   maxWorkers: number
   maxChallengeRounds: number
+  delegateExecution: boolean
 }
 
 export interface AcpProviderPreset {
@@ -209,7 +215,8 @@ export const DEFAULT_COLLAB_SETTINGS: CollabSettings = {
   defaultWorkspaceMode: "inherit",
   defaultPermissionPolicy: "follow_session",
   maxWorkers: 4,
-  maxChallengeRounds: 3
+  maxChallengeRounds: 3,
+  delegateExecution: false
 }
 
 export function resolveEffectiveCollabPolicy(
@@ -387,7 +394,8 @@ export function toCollabRuntimeSettings(
     defaultPermissionPolicy: normalized.defaultPermissionPolicy,
     sessionPermissionMode: sessionPermissionMode ?? null,
     maxWorkers: normalized.maxWorkers,
-    maxChallengeRounds: normalized.maxChallengeRounds
+    maxChallengeRounds: normalized.maxChallengeRounds,
+    delegateExecution: normalized.delegateExecution
   }
 }
 
@@ -549,7 +557,11 @@ function normalizeCollabSettings(
     defaultWorkspaceMode: normalizeWorkspaceMode(source.defaultWorkspaceMode),
     defaultPermissionPolicy,
     maxWorkers: clampMaxWorkers(source.maxWorkers),
-    maxChallengeRounds: clampMaxChallengeRounds(source.maxChallengeRounds)
+    maxChallengeRounds: clampMaxChallengeRounds(source.maxChallengeRounds),
+    delegateExecution:
+      typeof source.delegateExecution === "boolean"
+        ? source.delegateExecution
+        : defaults.delegateExecution
   }
 }
 

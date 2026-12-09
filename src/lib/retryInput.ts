@@ -1,6 +1,7 @@
 import type { DocumentPayload, ImagePayload, UIMessage } from "@/types/ui"
 import { compileUserInput } from "./compileUserInput"
-import { decodeCliCommandEnvelope } from "./commandRegistry"
+import { decodeCliCommandEnvelope, parseCommand } from "./commandRegistry"
+import type { CollaborationMode } from "./collabSettings"
 
 /** Reconstruct from the authoritative transcript; UI thumbnails alone are not retry payloads. */
 export function retryInputFromTranscript(event: unknown, message: UIMessage) {
@@ -36,5 +37,9 @@ export function retryInputFromTranscript(event: unknown, message: UIMessage) {
       : index === firstText && text ? [{ ...block, text }] : [])
     if (firstText < 0 && text) cliBlocks.unshift({ type: "text", text })
   }
-  return { localId: message.id, text, images, documents, cliBlocks, ts: message.ts }
+  const attempt = message.attemptDetails?.find((a) => a.id === message.attemptId)
+  const context = attempt?.configuration?.context as { collaborationMode?: unknown } | undefined
+  const collaborationMode: CollaborationMode = parseCommand(text)?.name === "swarm" || context?.collaborationMode === "swarm"
+    ? "swarm" : context?.collaborationMode === true
+  return { localId: message.id, text, images, documents, cliBlocks, ts: message.ts, collaborationMode }
 }

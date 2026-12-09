@@ -1,10 +1,11 @@
-import { Folder, Sparkles } from "lucide-react"
+import { Folder, MessageCircle, Sparkles } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import type { Project } from "@/lib/projects"
+import { isScratchProject, type Project } from "@/lib/projects"
 
 interface Props {
   project: Project | null
   onAddProject: () => void
+  onStartScratch?: () => void
   suggestions?: string[]
   onPickSuggestion?: (s: string) => void
 }
@@ -12,6 +13,7 @@ interface Props {
 export function Welcome({
   project,
   onAddProject,
+  onStartScratch,
   suggestions,
   onPickSuggestion
 }: Props) {
@@ -25,12 +27,31 @@ export function Welcome({
           欢迎使用 Claudinal
         </h1>
         <p className="text-muted-foreground text-sm">
-          添加一个工作目录开始对话。
+          添加一个工作目录开始对话，或者直接随便问问。
         </p>
-        <Button onClick={onAddProject} size="lg" className="mt-2">
-          <Folder />
-          添加项目
-        </Button>
+        <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+          <Button onClick={onAddProject} size="lg">
+            <Folder />
+            添加项目
+          </Button>
+          {onStartScratch && (
+            <Button onClick={onStartScratch} size="lg" variant="outline">
+              <MessageCircle />
+              临时对话
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (isScratchProject(project)) {
+    return (
+      <div className="text-center space-y-2">
+        <h1 className="text-3xl font-semibold tracking-tight">有什么想问的？</h1>
+        <p className="break-all font-mono text-xs text-muted-foreground">
+          {project.cwd}
+        </p>
       </div>
     )
   }

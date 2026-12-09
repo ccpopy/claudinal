@@ -7,6 +7,7 @@ import {
   History as HistoryIcon,
   Hourglass,
   Loader2,
+  MessageCircle,
   MessageSquarePlus,
   MoreHorizontal,
   Pin,
@@ -42,7 +43,7 @@ import {
   watchSessions,
   type SessionMeta
 } from "@/lib/ipc"
-import type { Project } from "@/lib/projects"
+import { isScratchProject, type Project } from "@/lib/projects"
 import type { TranscriptTarget } from "@/lib/transcriptNavigation"
 import { isEditableShortcutTarget } from "@/lib/keyboard"
 import { listPinned, togglePin, type PinnedRef } from "@/lib/pinned"
@@ -92,6 +93,7 @@ interface Props {
   onAdd: () => void
   onRemove: (id: string) => void
   onNewConversation: () => void
+  onNewScratchConversation?: () => void
   onOpenSettings: () => void
   onOpenPlugins: () => void
   onOpenHistory?: () => void
@@ -160,6 +162,7 @@ export function Sidebar({
   onAdd,
   onRemove,
   onNewConversation,
+  onNewScratchConversation,
   onOpenSettings,
   onOpenPlugins,
   onOpenHistory,
@@ -580,6 +583,21 @@ export function Sidebar({
             <MessageSquarePlus />
             新对话
           </Button>
+          {onNewScratchConversation && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  className="justify-start gap-2 h-8 px-2 text-sm font-medium hover:bg-sidebar-accent/50 hover:text-sidebar-foreground"
+                  onClick={onNewScratchConversation}
+                >
+                  <MessageCircle />
+                  临时对话
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right">不绑定项目，随手问问 (Ctrl+Shift+N)</TooltipContent>
+            </Tooltip>
+          )}
           <Button
             variant="ghost"
             className="group justify-start gap-2 h-8 px-2 text-sm font-medium hover:bg-sidebar-accent/50 hover:text-sidebar-foreground data-[active=true]:bg-sidebar-accent data-[active=true]:text-sidebar-foreground"
@@ -836,6 +854,7 @@ export function Sidebar({
             onSelectSession={onSelectSession}
             onSelectProject={onSelectProject}
             onNewConversation={onNewConversation}
+            onNewScratchConversation={onNewScratchConversation}
             onAddProject={onAdd}
             onOpenSettings={onOpenSettings}
             onOpenPlugins={onOpenPlugins}
@@ -1041,7 +1060,11 @@ function ProjectNode({
           aria-expanded={isExpanded}
           aria-label={`${isExpanded ? "折叠" : "展开"}项目 ${project.name}`}
         >
-          <FolderOpen className="size-3.5 shrink-0 text-sidebar-foreground/60" />
+          {isScratchProject(project) ? (
+            <MessageCircle className="size-3.5 shrink-0 text-sidebar-foreground/60" />
+          ) : (
+            <FolderOpen className="size-3.5 shrink-0 text-sidebar-foreground/60" />
+          )}
           <span className="truncate">{project.name}</span>
         </button>
         <div className="group/project-actions relative flex h-5 w-10 shrink-0 items-center justify-end">

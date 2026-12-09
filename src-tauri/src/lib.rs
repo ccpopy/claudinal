@@ -178,6 +178,7 @@ pub fn run() {
             commands::preview_session_rewind,
             commands::rewind_session_files,
             commands::create_dir,
+            commands::scratch_default_dir,
             commands::path_exists,
             commands::resolve_local_path,
             commands::default_workspace_root,

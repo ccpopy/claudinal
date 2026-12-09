@@ -11,7 +11,7 @@
 //!   `wait_for_board` event wakeups.
 //! - Real-time `collab:event` Tauri event emission + atomic disk persistence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -43,7 +43,7 @@ use crate::collab::providers::{
 use crate::collab::store::{
     append_board_jsonl_in, delete_swarm_in, list_swarms_in, normalize_cwd_for_match, now_rfc3339,
     preview, read_swarm_in, resolve_runtime_session_id, v2_storage_root, write_swarm_in,
-    write_text, VerificationRecord,
+    write_swarm_spill_in, write_text, VerificationRecord,
 };
 use crate::collab::types::{
     normalize_worker_name, parse_board_mentions, parse_board_tags, BoardMessage, CollabEvent,
@@ -63,8 +63,18 @@ const MAX_BROKER_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORKER_ENTRIES: usize = 400;
 /// Maximum characters stored inside a single entry's text payload.
 const MAX_ENTRY_TEXT_CHARS: usize = 64 * 1024;
-/// Maximum characters stored in `worker.last_summary` and auto-posted board summaries.
+/// Maximum characters retained in a worker's compact status summary.
 const MAX_SUMMARY_CHARS: usize = 2400;
+/// Maximum characters for a board message kept inline before spilling full text to disk.
+const INLINE_BOARD_MSG_MAX_CHARS: usize = 1200;
+/// Excerpt length included inline when a board message is spilled to disk.
+const INLINE_SPILL_EXCERPT_CHARS: usize = 900;
+/// Maximum characters for an explicit `contextNote` kept inline before spilling to disk.
+const HANDOFF_NOTE_INLINE_MAX_CHARS: usize = 800;
+/// Maximum characters per compact digest line in structured startup context.
+const DIGEST_ITEM_MAX_CHARS: usize = 220;
+/// Maximum characters per compact peer index line in relevance-filtered wakeups.
+const WAKEUP_PEER_INDEX_MAX_CHARS: usize = 120;
 /// Default timeout for a single native CLI worker turn (10 minutes).
 const NATIVE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default timeout for a single ACP prompt turn (15 minutes).
@@ -122,6 +132,16 @@ pub struct CollabAddWorkerRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub clear_on_new_task: Option<bool>,
+    #[serde(default)]
+    pub context_mode: Option<String>,
+    #[serde(default)]
+    pub fork_from_worker: Option<String>,
+    #[serde(default)]
+    pub context_note: Option<String>,
+    #[serde(default)]
+    pub evidence_refs: Option<Vec<String>>,
+    #[serde(default)]
+    pub context_seqs: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +152,12 @@ pub struct CollabSendWorkerRequest {
     pub message: String,
     #[serde(default)]
     pub challenge: Option<bool>,
+    #[serde(default)]
+    pub context_note: Option<String>,
+    #[serde(default)]
+    pub evidence_refs: Option<Vec<String>>,
+    #[serde(default)]
+    pub context_seqs: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,20 +236,27 @@ struct LiveAcpSession {
     update_tx: mpsc::UnboundedSender<AcpUpdateEvent>,
     flush_rx: watch::Receiver<u64>,
     next_flush_seq: AtomicU64,
+    /// Full current reply for the board. The UI transcript retains bounded entries.
+    reply_text: Arc<StdMutex<String>>,
     pump_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl LiveAcpSession {
-    async fn wait_for_updates_flush(&self) {
+    async fn wait_for_updates_flush(&self) -> Result<()> {
         let seq = self.next_flush_seq.fetch_add(1, Ordering::SeqCst);
-        let _ = self.update_tx.send(AcpUpdateEvent::Unknown {
-            session_id: self.session_id.clone(),
-            update_type: FLUSH_UPDATE_TYPE.into(),
-            raw: json!(seq),
-        });
+        self.update_tx
+            .send(AcpUpdateEvent::Unknown {
+                session_id: self.session_id.clone(),
+                update_type: FLUSH_UPDATE_TYPE.into(),
+                raw: json!(seq),
+            })
+            .map_err(|_| Error::Other("ACP update channel closed before final report".into()))?;
         let mut rx = self.flush_rx.clone();
-        let _ =
-            tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|seen| *seen >= seq)).await;
+        tokio::time::timeout(ACP_TURN_TIMEOUT, rx.wait_for(|seen| *seen >= seq))
+            .await
+            .map_err(|_| Error::Other("ACP final report updates timed out".into()))?
+            .map_err(|_| Error::Other("ACP update pump closed before final report".into()))?;
+        Ok(())
     }
 
     fn abort_pumps(&self) {
@@ -238,6 +271,14 @@ struct QueuedTurn {
     generation: u64,
     previous: Option<oneshot::Receiver<()>>,
     finished: oneshot::Sender<()>,
+    handoff: Option<QueuedHandoff>,
+}
+
+struct QueuedHandoff {
+    dispatch_seq: u64,
+    note: Option<String>,
+    evidence_refs: Vec<String>,
+    context_seqs: Vec<u64>,
 }
 
 struct LiveWorkerHandle {
@@ -245,9 +286,12 @@ struct LiveWorkerHandle {
     acp: StdMutex<Option<Arc<LiveAcpSession>>>,
     native_cancel: StdMutex<Option<watch::Sender<bool>>>,
     last_seen_board_seq: AtomicU64,
+    initial_dispatch_seq: Option<u64>,
     peer_wake_count: AtomicU32,
-    posted_during_turn: AtomicU64,
+    posted_report: StdMutex<Option<String>>,
     external_session_id: StdMutex<Option<String>>,
+    /// `(source_provider, source_external_session_id)` captured for initial-turn native fork.
+    fork_source_session: Option<(String, String)>,
     /// Monotonic turn generation counter (prevents cancel/send races between unwinding and queued turns).
     turn_gen: AtomicU64,
     cancelled_gen: AtomicU64,
@@ -261,15 +305,19 @@ impl LiveWorkerHandle {
         launch: ResolvedProviderLaunch,
         initial_seq: u64,
         external_session_id: Option<String>,
+        initial_dispatch_seq: Option<u64>,
+        fork_source_session: Option<(String, String)>,
     ) -> Self {
         Self {
             turn_tail: StdMutex::new(None),
             acp: StdMutex::new(None),
             native_cancel: StdMutex::new(None),
             last_seen_board_seq: AtomicU64::new(initial_seq),
+            initial_dispatch_seq,
             peer_wake_count: AtomicU32::new(0),
-            posted_during_turn: AtomicU64::new(0),
+            posted_report: StdMutex::new(None),
             external_session_id: StdMutex::new(external_session_id),
+            fork_source_session,
             turn_gen: AtomicU64::new(0),
             cancelled_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -285,6 +333,7 @@ impl LiveWorkerHandle {
             generation: self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1,
             previous: tail.replace(next),
             finished,
+            handoff: None,
         }
     }
 
@@ -328,10 +377,10 @@ impl LiveWorkerHandle {
         }
     }
 
-    fn record_claude_session(&self, sid: String) {
+    fn record_claude_session(&self, sid: &str) {
         let mut guard = self.claude_child_sessions.lock().unwrap();
-        if !guard.iter().any(|existing| existing == &sid) {
-            guard.push(sid);
+        if !guard.iter().any(|existing| existing == sid) {
+            guard.push(sid.to_owned());
         }
     }
 
@@ -486,6 +535,27 @@ impl CollabBroker {
 
     fn disk_delete_swarm(&self, swarm_id: &str) -> Result<bool> {
         delete_swarm_in(&self.swarms_dir()?, swarm_id)
+    }
+
+    fn disk_write_spill(&self, swarm_id: &str, name: &str, content: &str) -> Result<PathBuf> {
+        write_swarm_spill_in(&self.swarms_dir()?, swarm_id, name, content)
+    }
+
+    fn spill_board_message_if_long(&self, swarm_id: &str, seq: u64, text: &str) -> Option<String> {
+        if text.chars().count() <= INLINE_BOARD_MSG_MAX_CHARS {
+            return None;
+        }
+        match self.disk_write_spill(swarm_id, &format!("board-{seq}.md"), text) {
+            Ok(path) => Some(path.display().to_string()),
+            Err(err) => {
+                warn!(
+                    swarm = %swarm_id,
+                    seq,
+                    "failed to spill long board message to disk: {err}"
+                );
+                None
+            }
+        }
     }
 
     async fn get_or_load_swarm(&self, swarm_id: &str) -> Result<Arc<AsyncMutex<SwarmSession>>> {
@@ -880,15 +950,7 @@ impl CollabBroker {
                         .worker_name
                         .clone()
                         .ok_or_else(|| Error::Other("worker token missing worker_name".into()))?;
-                    req.author = Some(worker_name.clone());
-
-                    if let Some(handle) = self
-                        .inner
-                        .live_workers
-                        .get(&(expected_swarm.to_string(), worker_name))
-                    {
-                        handle.posted_during_turn.fetch_add(1, Ordering::SeqCst);
-                    }
+                    req.author = Some(worker_name);
                 } else if req
                     .author
                     .as_deref()
@@ -899,8 +961,24 @@ impl CollabBroker {
                     req.author = Some("coordinator".into());
                 }
                 let msg = if scope.role == "worker" {
-                    self.publish_board_message(req, scope.settings.clone(), true)
-                        .await?
+                    let msg = self
+                        .publish_board_message(req, scope.settings.clone(), true)
+                        .await?;
+                    if msg
+                        .tags
+                        .iter()
+                        .any(|tag| matches!(tag.as_str(), "RESULT" | "QUESTION"))
+                    {
+                        if let Some(handle) = self
+                            .inner
+                            .live_workers
+                            .get(&(msg.swarm_id.clone(), msg.author.clone()))
+                        {
+                            *handle.posted_report.lock().unwrap() =
+                                Some(truncate_chars(&msg.text, MAX_SUMMARY_CHARS));
+                        }
+                    }
+                    msg
                 } else {
                     self.post_board(req, Some(scope.settings.clone())).await?
                 };
@@ -943,14 +1021,27 @@ impl CollabBroker {
                     .and_then(Value::as_u64)
                     .unwrap_or(50)
                     .clamp(1, 200) as usize;
+                let requested_seqs = arguments
+                    .get("seqs")
+                    .map(|seqs| serde_json::from_value::<HashSet<u64>>(seqs.clone()))
+                    .transpose()?;
                 let swarm = self.read_swarm(&swarm_id).await?;
-                let messages: Vec<BoardMessage> = swarm
-                    .board
-                    .iter()
-                    .filter(|m| m.seq > since_seq)
-                    .take(limit)
-                    .cloned()
-                    .collect();
+                let messages: Vec<BoardMessage> = if let Some(wanted) = requested_seqs {
+                    swarm
+                        .board
+                        .iter()
+                        .filter(|m| wanted.contains(&m.seq))
+                        .cloned()
+                        .collect()
+                } else {
+                    swarm
+                        .board
+                        .iter()
+                        .filter(|m| m.seq > since_seq)
+                        .take(limit)
+                        .cloned()
+                        .collect()
+                };
                 Ok(json!({
                     "swarmId": swarm.id,
                     "lastSeq": swarm.last_seq,
@@ -1218,11 +1309,33 @@ impl CollabBroker {
             ));
         }
 
+        let context_mode = normalize_context_mode(req.context_mode.as_deref())?;
+        let fork_from_worker = req
+            .fork_from_worker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_worker_name)
+            .transpose()?;
+        if fork_from_worker.is_some() && context_mode != "fork" {
+            return Err(Error::Other(
+                "forkFromWorker requires contextMode=fork".into(),
+            ));
+        }
+        let context_note = req
+            .context_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let evidence_refs = clean_evidence_refs(req.evidence_refs);
+        let context_seqs = clean_context_seqs(req.context_seqs);
+
         let settings = self.effective_settings(Some(&req.swarm_id), settings_override);
         settings.require_enabled_provider(&provider_id)?;
         let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
 
-        // Pre-validate swarm capacity, duplicate name, and fetch swarm cwd before expensive I/O.
+        // Pre-validate swarm capacity, duplicate name, fork source, and fetch swarm cwd before expensive I/O.
         let (swarm_cwd, max_workers) = {
             let guard = swarm_arc.lock().await;
             if guard.workers.iter().any(|w| w.name == worker_name) {
@@ -1230,6 +1343,14 @@ impl CollabBroker {
                     "worker '{worker_name}' already exists in swarm {}",
                     req.swarm_id
                 )));
+            }
+            if let Some(src_name) = fork_from_worker.as_deref() {
+                if !guard.workers.iter().any(|w| w.name == src_name) {
+                    return Err(Error::Other(format!(
+                        "forkFromWorker '{src_name}' not found in swarm {}",
+                        req.swarm_id
+                    )));
+                }
             }
             let cap = guard.max_workers.clamp(1, HARD_MAX_WORKERS) as usize;
             if guard.workers.len() >= cap {
@@ -1374,10 +1495,17 @@ impl CollabBroker {
             full_access: worker_policy.full_access,
             permission_caveat: launch.permission_caveat.clone(),
             clear_on_new_task,
+            context_mode: Some(context_mode.clone()),
+            forked_from: fork_from_worker.clone(),
+            forked: None,
+            context_note,
+            evidence_refs,
+            context_seqs,
             status: "starting".into(),
             external_session_id: None,
             config_options: Vec::new(),
             entries: Vec::new(),
+            turn_start_seq: 0,
             changed_files: Vec::new(),
             change_notice: None,
             challenge_round: 0,
@@ -1401,6 +1529,42 @@ impl CollabBroker {
                     req.swarm_id
                 ))));
             }
+            if let Some(src_name) = fork_from_worker.as_deref() {
+                if !guard.workers.iter().any(|w| w.name == src_name) {
+                    return Err(abort_add(Error::Other(format!(
+                        "forkFromWorker '{src_name}' not found in swarm {}",
+                        req.swarm_id
+                    ))));
+                }
+            }
+
+            let fork_source_session = if context_mode == "fork" {
+                if let Some(src_name) = fork_from_worker.as_deref() {
+                    guard
+                        .workers
+                        .iter()
+                        .find(|w| w.name == src_name)
+                        .and_then(|src| {
+                            let sid = src.external_session_id.clone().or_else(|| {
+                                self.inner
+                                    .live_workers
+                                    .get(&(req.swarm_id.clone(), src_name.to_string()))
+                                    .and_then(|h| h.external_session_id.lock().unwrap().clone())
+                            });
+                            sid.filter(|s| !s.trim().is_empty())
+                                .map(|s| (src.provider.clone(), s))
+                        })
+                } else {
+                    guard
+                        .claude_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| ("claude".to_string(), s.to_string()))
+                }
+            } else {
+                None
+            };
 
             guard.workers.push(worker.clone());
             guard.last_seq += 1;
@@ -1409,6 +1573,7 @@ impl CollabBroker {
             } else {
                 format!("@{worker_name} {brief}")
             };
+            let spill_path = self.spill_board_message_if_long(&req.swarm_id, guard.last_seq, &text);
             let msg = BoardMessage {
                 seq: guard.last_seq,
                 id: Uuid::new_v4().to_string(),
@@ -1419,12 +1584,19 @@ impl CollabBroker {
                 tags: Vec::new(),
                 text,
                 reply_to_seq: None,
+                spill_path,
                 created_at: now_rfc3339(),
             };
             guard.board.push(msg.clone());
             self.disk_append_board(&req.swarm_id, &msg)?;
             self.disk_write_swarm(&mut guard)?;
-            let handle = Arc::new(LiveWorkerHandle::new(launch, msg.seq, None));
+            let handle = Arc::new(LiveWorkerHandle::new(
+                launch,
+                msg.seq,
+                None,
+                Some(msg.seq),
+                fork_source_session,
+            ));
             let turn = handle.queue_turn();
             self.inner
                 .live_workers
@@ -1465,6 +1637,14 @@ impl CollabBroker {
         if message.is_empty() {
             return Err(Error::Other("message is required".into()));
         }
+        let context_note = req
+            .context_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let evidence_refs = clean_evidence_refs(req.evidence_refs);
+        let context_seqs = clean_context_seqs(req.context_seqs);
 
         let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
         let is_challenge = req.challenge.unwrap_or(false)
@@ -1558,6 +1738,7 @@ impl CollabBroker {
             } else {
                 parse_board_tags(&text)
             };
+            let spill_path = self.spill_board_message_if_long(&req.swarm_id, guard.last_seq, &text);
             let msg = BoardMessage {
                 seq: guard.last_seq,
                 id: Uuid::new_v4().to_string(),
@@ -1568,12 +1749,22 @@ impl CollabBroker {
                 tags,
                 text,
                 reply_to_seq: None,
+                spill_path,
                 created_at: now_rfc3339(),
             };
             guard.board.push(msg.clone());
             self.disk_append_board(&req.swarm_id, &msg)?;
             self.disk_write_swarm(&mut guard)?;
-            (guard.clone(), msg, handle.queue_turn())
+            let mut turn = handle.queue_turn();
+            if context_note.is_some() || !evidence_refs.is_empty() || !context_seqs.is_empty() {
+                turn.handoff = Some(QueuedHandoff {
+                    dispatch_seq: msg.seq,
+                    note: context_note,
+                    evidence_refs,
+                    context_seqs,
+                });
+            }
+            (guard.clone(), msg, turn)
         };
 
         self.emit(CollabEvent::BoardMessage {
@@ -1589,7 +1780,7 @@ impl CollabBroker {
         handle.peer_wake_count.store(0, Ordering::SeqCst);
         handle
             .last_seen_board_seq
-            .store(board_msg.seq, Ordering::SeqCst);
+            .fetch_max(board_msg.seq, Ordering::SeqCst);
 
         let broker = self.clone();
         let sw_id = req.swarm_id.clone();
@@ -1648,6 +1839,7 @@ impl CollabBroker {
             };
 
             guard.last_seq += 1;
+            let spill_path = self.spill_board_message_if_long(&req.swarm_id, guard.last_seq, &text);
             let msg = BoardMessage {
                 seq: guard.last_seq,
                 id: Uuid::new_v4().to_string(),
@@ -1658,6 +1850,7 @@ impl CollabBroker {
                 tags: tags.clone(),
                 text: text.clone(),
                 reply_to_seq: req.reply_to_seq,
+                spill_path,
                 created_at: now_rfc3339(),
             };
             guard.board.push(msg.clone());
@@ -1665,8 +1858,12 @@ impl CollabBroker {
             self.disk_write_swarm(&mut guard)?;
 
             let targets: Vec<(String, String, Option<String>)> =
-                if wake_mentions && !mentions.is_empty() {
+                if wake_mentions && (!mentions.is_empty() || msg.reply_to_seq.is_some()) {
                     let wake_all = mentions.iter().any(|m| m == "all");
+                    let reply_author = msg
+                        .reply_to_seq
+                        .and_then(|seq| guard.board.iter().find(|m| m.seq == seq))
+                        .map(|m| m.author.as_str());
                     guard
                         .workers
                         .iter()
@@ -1676,7 +1873,9 @@ impl CollabBroker {
                                     w.status.as_str(),
                                     "closed" | "auth_required" | "waiting_permission"
                                 )
-                                && (wake_all || mentions.iter().any(|m| m == &w.name))
+                                && (wake_all
+                                    || mentions.iter().any(|m| m == &w.name)
+                                    || reply_author == Some(w.name.as_str()))
                         })
                         .map(|w| {
                             (
@@ -1723,16 +1922,14 @@ impl CollabBroker {
                 // Atomically verify the worker is idle/cancelled, check peer_wake_count budget,
                 // build the unread prompt, and transition status -> "starting" BEFORE spawning so
                 // an immediate `wait_for_board(wait_for_idle = true)` never returns prematurely!
-                let woken = {
+                let (woken_worker, unread_prompt, turn) = {
                     let mut guard = swarm_arc.lock().await;
-                    let is_wakeable = guard
-                        .workers
-                        .iter()
-                        .find(|w| w.name == target_name)
-                        .is_some_and(|w| matches!(w.status.as_str(), "idle" | "cancelled"));
-                    if !is_wakeable {
-                        None
-                    } else if is_peer_post
+                    let Some(index) = guard.workers.iter().position(|w| {
+                        w.name == target_name && matches!(w.status.as_str(), "idle" | "cancelled")
+                    }) else {
+                        continue;
+                    };
+                    if is_peer_post
                         && handle.peer_wake_count.load(Ordering::SeqCst) >= max_challenge_rounds
                     {
                         info!(
@@ -1741,43 +1938,34 @@ impl CollabBroker {
                             rounds = handle.peer_wake_count.load(Ordering::SeqCst),
                             "skipping peer @mention wake: reached max_challenge_rounds circuit breaker"
                         );
-                        None
-                    } else {
-                        if is_peer_post {
-                            handle.peer_wake_count.fetch_add(1, Ordering::SeqCst);
-                        } else {
-                            handle.peer_wake_count.store(0, Ordering::SeqCst);
-                        }
-                        let last_seen = handle.last_seen_board_seq.load(Ordering::SeqCst);
-                        let unread_prompt = format_unread_board_prompt(
-                            &guard.board,
-                            &target_name,
-                            last_seen,
-                            msg.seq,
-                        );
-                        let worker = guard
-                            .workers
-                            .iter_mut()
-                            .find(|w| w.name == target_name)
-                            .expect("wakeable worker exists");
-                        worker.status = "starting".into();
-                        worker.updated_at = now_rfc3339();
-                        let w_clone = worker.clone();
-                        let _ = self.disk_write_swarm(&mut guard);
-                        Some((w_clone, unread_prompt, handle.queue_turn()))
+                        continue;
                     }
-                };
-
-                let Some((woken_worker, unread_prompt, turn)) = woken else {
-                    continue;
+                    if is_peer_post {
+                        handle.peer_wake_count.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        handle.peer_wake_count.store(0, Ordering::SeqCst);
+                    }
+                    let last_seen = handle
+                        .last_seen_board_seq
+                        .fetch_max(msg.seq, Ordering::SeqCst);
+                    let unread_prompt = format_unread_board_prompt(
+                        &guard.board,
+                        &guard.workers[index],
+                        last_seen,
+                        msg.seq,
+                    );
+                    let worker = &mut guard.workers[index];
+                    worker.status = "starting".into();
+                    worker.updated_at = now_rfc3339();
+                    let w_clone = worker.clone();
+                    let _ = self.disk_write_swarm(&mut guard);
+                    (w_clone, unread_prompt, handle.queue_turn())
                 };
 
                 self.emit(CollabEvent::WorkerUpdated {
                     swarm_id: req.swarm_id.clone(),
                     worker: woken_worker,
                 });
-
-                handle.last_seen_board_seq.store(msg.seq, Ordering::SeqCst);
 
                 let broker = self.clone();
                 let sw_id = req.swarm_id.clone();
@@ -2436,6 +2624,9 @@ impl CollabBroker {
                             worker_name: worker_name.clone(),
                             message: text,
                             challenge: Some(true),
+                            context_note: None,
+                            evidence_refs: None,
+                            context_seqs: None,
                         },
                         settings.clone(),
                     )
@@ -2543,6 +2734,7 @@ impl CollabBroker {
                 "[RESULT] 验证命令 `{command}` ({status_label}, exit={})\n目录: `{target_cwd}`\n{snippet}",
                 output.exit_code
             );
+            let spill_path = self.spill_board_message_if_long(&req.swarm_id, guard.last_seq, &text);
             let msg = BoardMessage {
                 seq: guard.last_seq,
                 id: Uuid::new_v4().to_string(),
@@ -2553,6 +2745,7 @@ impl CollabBroker {
                 tags: parse_board_tags(&text),
                 text,
                 reply_to_seq: None,
+                spill_path,
                 created_at: now_rfc3339(),
             };
             guard.board.push(msg.clone());
@@ -2802,6 +2995,8 @@ impl CollabBroker {
             launch,
             initial_seq,
             external_session_id,
+            None,
+            None,
         ));
         let mut entry = self
             .inner
@@ -2835,6 +3030,7 @@ impl CollabBroker {
                 user_message,
                 is_initial_turn,
                 turn.generation,
+                turn.handoff,
                 settings,
             )
             .await;
@@ -2851,19 +3047,28 @@ impl CollabBroker {
         user_message: String,
         is_initial_turn: bool,
         expected_gen: u64,
+        handoff: Option<QueuedHandoff>,
         settings: CollabRuntimeSettings,
     ) {
         if handle.is_turn_cancelled(expected_gen) {
             return;
         }
-        handle.posted_during_turn.store(0, Ordering::SeqCst);
+        handle.posted_report.lock().unwrap().take();
 
         let Ok(swarm_arc) = self.get_or_load_swarm(&swarm_id).await else {
             return;
         };
 
         // Mark worker working & snapshot parameters.
-        let (worker_snap, swarm_title, swarm_goal, swarm_cwd, recent_board) = {
+        let (
+            worker_snap,
+            swarm_title,
+            swarm_goal,
+            swarm_cwd,
+            base_startup_context,
+            fork_fallback_context,
+            user_message,
+        ) = {
             let mut guard = swarm_arc.lock().await;
             let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) else {
                 return;
@@ -2912,21 +3117,75 @@ impl CollabBroker {
             worker.permission_policy = policy.permission_policy;
             worker.full_access = policy.full_access;
             worker.status = "working".into();
+            worker.turn_start_seq = worker.entries.last().map_or(0, |entry| entry.seq);
             worker.updated_at = now_rfc3339();
+            // A queued send only changes the displayed handoff when its turn starts.
+            let new_handoff_seq = handoff.as_ref().map(|h| h.dispatch_seq);
+            if let Some(handoff) = handoff {
+                worker.context_note = handoff.note;
+                worker.evidence_refs = handoff.evidence_refs;
+                worker.context_seqs = handoff.context_seqs;
+            }
             let w_clone = worker.clone();
             let title = guard.title.clone();
             let goal = guard.goal.clone();
             let sw_cwd = guard.cwd.clone();
-            let board_tail: Vec<String> = guard
-                .board
-                .iter()
-                .rev()
-                .take(8)
-                .rev()
-                .map(|m| format!("#{} {}: {}", m.seq, m.author, truncate_chars(&m.text, 400)))
-                .collect();
+            let needs_startup_context = is_initial_turn
+                || w_clone.clear_on_new_task
+                || w_clone.external_session_id.is_none()
+                || (w_clone.protocol == "acp" && handle.current_acp().is_none());
+            let dispatch_seq = is_initial_turn
+                .then_some(handle.initial_dispatch_seq)
+                .flatten();
+            let write_spill = |name: &str, content: &str| {
+                self.disk_write_spill(&swarm_id, name, content)
+                    .ok()
+                    .map(|p| p.display().to_string())
+            };
+            let handoff = new_handoff_seq.and_then(|seq| {
+                let filename = format!("handoff-{worker_name}-seq-{seq}.md");
+                format_handoff_attachments(
+                    &guard.board,
+                    w_clone.context_note.as_deref(),
+                    &w_clone.evidence_refs,
+                    &w_clone.context_seqs,
+                    Some(seq),
+                    BoardAccess::for_worker(&w_clone),
+                    |content| write_spill(&filename, content),
+                )
+            });
+            let user_message = match handoff {
+                Some(context) => format!("{context}\n\n{user_message}"),
+                None => user_message,
+            };
+            let (base_ctx, fallback_ctx) = if needs_startup_context {
+                let base = build_startup_context(
+                    &guard,
+                    &w_clone,
+                    dispatch_seq,
+                    new_handoff_seq.is_none(),
+                    write_spill,
+                );
+                let fallback = if is_initial_turn && w_clone.context_mode.as_deref() == Some("fork")
+                {
+                    build_fork_fallback_handoff(&guard, &w_clone)
+                } else {
+                    None
+                };
+                (base, fallback)
+            } else {
+                (None, None)
+            };
             let _ = self.disk_write_swarm(&mut guard);
-            (w_clone, title, goal, sw_cwd, board_tail)
+            (
+                w_clone,
+                title,
+                goal,
+                sw_cwd,
+                base_ctx,
+                fallback_ctx,
+                user_message,
+            )
         };
 
         self.emit(CollabEvent::WorkerUpdated {
@@ -2958,7 +3217,8 @@ impl CollabBroker {
                 &handle,
                 &role_contract,
                 &user_message,
-                &recent_board,
+                base_startup_context.as_deref(),
+                fork_fallback_context.as_deref(),
                 is_initial_turn,
                 expected_gen,
                 &settings,
@@ -2971,7 +3231,8 @@ impl CollabBroker {
                 &handle,
                 &role_contract,
                 &user_message,
-                &recent_board,
+                base_startup_context.as_deref(),
+                fork_fallback_context.as_deref(),
                 is_initial_turn,
                 expected_gen,
             )
@@ -3009,43 +3270,63 @@ impl CollabBroker {
         // Finalize turn state.
         match turn_outcome {
             Ok(TurnFinish::Completed { reply_text }) => {
-                let final_summary = reply_text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| truncate_chars(s, MAX_SUMMARY_CHARS));
-
-                if !handle.is_turn_cancelled(expected_gen)
-                    && handle.posted_during_turn.load(Ordering::SeqCst) == 0
-                {
-                    if let Some(summary) = final_summary.as_deref() {
-                        let board_text = if parse_board_tags(summary).is_empty() {
-                            if summary.starts_with('@') {
-                                format!("[RESULT] {summary}")
-                            } else {
-                                format!("@coordinator [RESULT] {summary}")
-                            }
-                        } else {
-                            summary.to_string()
-                        };
-                        if let Err(err) = self
-                            .publish_board_message(
-                                CollabPostBoardRequest {
-                                    swarm_id: swarm_id.clone(),
-                                    author: Some(worker_name.clone()),
-                                    text: board_text,
-                                    reply_to_seq: None,
-                                    wake_mentions: Some(true),
-                                },
-                                settings.clone(),
-                                true,
-                            )
-                            .await
-                        {
-                            warn!(swarm = %swarm_id, worker = %worker_name, "failed to auto-post worker summary to board: {err}");
-                        }
-                    }
+                if handle.is_turn_cancelled(expected_gen) {
+                    return;
                 }
+                let reply = {
+                    let guard = swarm_arc.lock().await;
+                    let worker = guard
+                        .workers
+                        .iter()
+                        .find(|w| w.name == worker_name)
+                        .unwrap();
+                    reply_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| current_worker_reply(worker))
+                        .map(str::to_owned)
+                };
+                let posted = handle
+                    .posted_report
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .filter(|report| {
+                        parse_board_tags(report).iter().any(|tag| tag == "RESULT")
+                            || reply.as_deref().is_none_or(|s| {
+                                parse_board_tags(s).iter().any(|tag| tag == "QUESTION")
+                            })
+                    });
+                let summary = if let Some(report) = posted {
+                    report
+                } else {
+                    let board_text = match reply.as_deref() {
+                        None => {
+                            "@coordinator [STATUS] 本轮已结束，助手未返回结果正文。".to_string()
+                        }
+                        Some(s) if !parse_board_tags(s).is_empty() => s.to_string(),
+                        Some(s) if s.starts_with('@') => format!("[RESULT] {s}"),
+                        Some(s) => format!("@coordinator [RESULT] {s}"),
+                    };
+                    if let Err(err) = self
+                        .publish_board_message(
+                            CollabPostBoardRequest {
+                                swarm_id: swarm_id.clone(),
+                                author: Some(worker_name.clone()),
+                                text: board_text.clone(),
+                                reply_to_seq: None,
+                                wake_mentions: Some(true),
+                            },
+                            settings.clone(),
+                            true,
+                        )
+                        .await
+                    {
+                        warn!(swarm = %swarm_id, worker = %worker_name, "failed to auto-post worker summary to board: {err}");
+                    }
+                    reply.unwrap_or(board_text)
+                };
                 let (updated_worker, last_seq) = {
                     let mut guard = swarm_arc.lock().await;
                     let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name)
@@ -3055,9 +3336,7 @@ impl CollabBroker {
                     if !matches!(worker.status.as_str(), "closed" | "cancelled") {
                         worker.status = handle.status_after_turn(expected_gen, "idle").into();
                     }
-                    if let Some(summary) = final_summary {
-                        worker.last_summary = Some(summary);
-                    }
+                    worker.last_summary = Some(truncate_chars(&summary, MAX_SUMMARY_CHARS));
                     worker.updated_at = now_rfc3339();
                     let updated = worker.clone();
                     let _ = self.disk_write_swarm(&mut guard);
@@ -3193,7 +3472,8 @@ impl CollabBroker {
         handle: &Arc<LiveWorkerHandle>,
         role_contract: &str,
         user_message: &str,
-        recent_board: &[String],
+        base_startup_context: Option<&str>,
+        fork_fallback_context: Option<&str>,
         is_initial_turn: bool,
         expected_gen: u64,
         settings: &CollabRuntimeSettings,
@@ -3248,6 +3528,7 @@ impl CollabBroker {
                     &worker.name,
                     Some(info.session_id.clone()),
                     config_options,
+                    None,
                 )
                 .await;
 
@@ -3259,6 +3540,7 @@ impl CollabBroker {
                     update_tx: existing.update_tx.clone(),
                     flush_rx: existing.flush_rx.clone(),
                     next_flush_seq: AtomicU64::new(existing.next_flush_seq.load(Ordering::SeqCst)),
+                    reply_text: existing.reply_text.clone(),
                     pump_tasks: StdMutex::new(
                         existing.pump_tasks.lock().unwrap().drain(..).collect(),
                     ),
@@ -3268,8 +3550,15 @@ impl CollabBroker {
             }
         }
 
-        let session = match live_session {
-            Some(existing) => existing,
+        let (session, origin) = match live_session {
+            Some(existing) => (
+                existing,
+                if needs_new_session {
+                    AcpSessionOrigin::Fresh
+                } else {
+                    AcpSessionOrigin::Resumed
+                },
+            ),
             None => {
                 self.spawn_and_init_acp_session(
                     swarm_id,
@@ -3277,6 +3566,7 @@ impl CollabBroker {
                     swarm_cwd,
                     handle,
                     role_contract,
+                    is_initial_turn,
                     settings,
                 )
                 .await?
@@ -3287,20 +3577,31 @@ impl CollabBroker {
             return Ok(TurnFinish::Cancelled);
         }
 
-        let prompt_text =
-            if is_initial_turn || needs_new_session || worker.external_session_id.is_none() {
-                if session.system_prompt_accepted {
-                    format_turn_prompt(None, user_message, recent_board)
-                } else {
-                    format_turn_prompt(Some(role_contract), user_message, recent_board)
-                }
+        let prompt_text = if origin == AcpSessionOrigin::Resumed {
+            format_turn_prompt(None, user_message, None)
+        } else {
+            let previous_summary = (!is_initial_turn && !needs_new_session)
+                .then(|| {
+                    worker
+                        .last_summary
+                        .as_deref()
+                        .map(|s| format!("Your previous result:\n{s}"))
+                })
+                .flatten();
+            let extra = if origin == AcpSessionOrigin::Fresh {
+                fork_fallback_context.or(previous_summary.as_deref())
             } else {
-                format_turn_prompt(None, user_message, &[])
+                None
             };
+            let context = combine_startup_context(base_startup_context, extra);
+            format_turn_prompt(
+                (!session.system_prompt_accepted).then_some(role_contract),
+                user_message,
+                context.as_deref(),
+            )
+        };
 
-        // Record entry count before prompt so we only extract this turn's assistant messages.
-        let entries_before = self.worker_entry_count(swarm_id, &worker.name).await;
-
+        session.reply_text.lock().unwrap().clear();
         let prompt_res = tokio::time::timeout(
             ACP_TURN_TIMEOUT,
             session.client.session_prompt(
@@ -3336,18 +3637,19 @@ impl CollabBroker {
 
         // Deterministic FIFO barrier: ensure every `session/update` emitted during
         // `session/prompt` has been applied to `SwarmSession` before finalizing!
-        session.wait_for_updates_flush().await;
+        session.wait_for_updates_flush().await?;
 
         if result.stop_reason == "cancelled" || handle.is_turn_cancelled(expected_gen) {
             return Ok(TurnFinish::Cancelled);
         }
 
-        let reply_text = self
-            .extract_worker_reply_since(swarm_id, &worker.name, entries_before)
-            .await;
-        Ok(TurnFinish::Completed { reply_text })
+        let reply_text = std::mem::take(&mut *session.reply_text.lock().unwrap());
+        Ok(TurnFinish::Completed {
+            reply_text: Some(reply_text),
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_and_init_acp_session(
         &self,
         swarm_id: &str,
@@ -3355,8 +3657,9 @@ impl CollabBroker {
         swarm_cwd: &str,
         handle: &Arc<LiveWorkerHandle>,
         role_contract: &str,
+        is_initial_turn: bool,
         settings: &CollabRuntimeSettings,
-    ) -> Result<Arc<LiveAcpSession>> {
+    ) -> Result<(Arc<LiveAcpSession>, AcpSessionOrigin)> {
         let worker_mcp = self
             .build_worker_acp_mcp_server(swarm_id, &worker.name, &worker.cwd, settings)
             .await?;
@@ -3372,11 +3675,13 @@ impl CollabBroker {
             AcpClient::spawn(launch_cfg, update_tx.clone(), perm_tx).map_err(Error::from)?,
         );
 
+        let reply_text = Arc::new(StdMutex::new(String::new()));
         let update_pump = self.spawn_acp_update_pump(
             swarm_id.to_string(),
             worker.name.clone(),
             update_rx,
             flush_tx,
+            reply_text.clone(),
         );
         let perm_pump = self.spawn_acp_permission_pump(
             swarm_id.to_string(),
@@ -3396,22 +3701,67 @@ impl CollabBroker {
             }
         };
 
-        // Attempt resume if we have a persisted session ID and agent supports resume.
-        let prev_sid = handle.external_session_id.lock().unwrap().clone();
-        let mut resumed_info: Option<(String, Vec<WorkerConfigOption>, bool)> = None;
-        if let Some(sid) = prev_sid {
-            if !worker.clear_on_new_task && init.capabilities.supports_resume {
-                if client
-                    .session_resume(&sid, &worker.cwd, vec![worker_mcp.clone()])
+        // 1) Attempt native ACP `session/fork` on initial turn when requested & supported.
+        let fork_source = if is_initial_turn {
+            handle.fork_source_session.clone()
+        } else {
+            None
+        };
+        let mut session_choice: Option<(String, Vec<WorkerConfigOption>, bool)> = None;
+        let mut origin = AcpSessionOrigin::Fresh;
+        if let Some((src_provider, src_sid)) = fork_source {
+            if src_provider == worker.provider && init.capabilities.supports_fork {
+                match client
+                    .session_fork(&src_sid, &worker.cwd, vec![worker_mcp.clone()])
                     .await
-                    .is_ok()
                 {
-                    resumed_info = Some((sid, worker.config_options.clone(), false));
+                    Ok(info) => {
+                        session_choice = Some((
+                            info.session_id,
+                            info.config_options,
+                            info.system_prompt_accepted,
+                        ));
+                        origin = AcpSessionOrigin::Forked;
+                    }
+                    Err(err) => {
+                        warn!(
+                            swarm = %swarm_id,
+                            worker = %worker.name,
+                            source_session = %src_sid,
+                            "ACP session/fork failed, falling back to session/new + structured handoff: {err}"
+                        );
+                    }
+                }
+            } else {
+                debug!(
+                    swarm = %swarm_id,
+                    worker = %worker.name,
+                    src_provider = %src_provider,
+                    worker_provider = %worker.provider,
+                    supports_fork = init.capabilities.supports_fork,
+                    "ACP native session/fork not applicable; using structured fork fallback"
+                );
+            }
+        }
+
+        // 2) Attempt resume if we have a persisted session ID and agent supports resume.
+        if session_choice.is_none() {
+            let prev_sid = handle.external_session_id.lock().unwrap().clone();
+            if let Some(sid) = prev_sid {
+                if !worker.clear_on_new_task && init.capabilities.supports_resume {
+                    if client
+                        .session_resume(&sid, &worker.cwd, vec![worker_mcp.clone()])
+                        .await
+                        .is_ok()
+                    {
+                        session_choice = Some((sid, worker.config_options.clone(), false));
+                        origin = AcpSessionOrigin::Resumed;
+                    }
                 }
             }
         }
 
-        let (session_id, initial_options, system_prompt_accepted) = match resumed_info {
+        let (session_id, initial_options, system_prompt_accepted) = match session_choice {
             Some(info) => info,
             None => {
                 let additional_dirs = if worker.cwd != swarm_cwd {
@@ -3466,6 +3816,8 @@ impl CollabBroker {
             &worker.name,
             Some(session_id.clone()),
             config_options,
+            (is_initial_turn && worker.context_mode.as_deref() == Some("fork"))
+                .then_some(origin == AcpSessionOrigin::Forked),
         )
         .await;
 
@@ -3477,10 +3829,11 @@ impl CollabBroker {
             update_tx,
             flush_rx,
             next_flush_seq: AtomicU64::new(1),
+            reply_text,
             pump_tasks: StdMutex::new(vec![update_pump, perm_pump]),
         });
         handle.set_acp(live.clone());
-        Ok(live)
+        Ok((live, origin))
     }
 
     async fn build_worker_acp_mcp_server(
@@ -3508,6 +3861,7 @@ impl CollabBroker {
         worker_name: String,
         mut update_rx: mpsc::UnboundedReceiver<AcpUpdateEvent>,
         flush_tx: watch::Sender<u64>,
+        reply_text: Arc<StdMutex<String>>,
     ) -> JoinHandle<()> {
         let broker = self.clone();
         tokio::spawn(async move {
@@ -3527,7 +3881,13 @@ impl CollabBroker {
                     }
                 }
                 broker
-                    .apply_acp_update(&swarm_id, &worker_name, event, &mut updates_since_persist)
+                    .apply_acp_update(
+                        &swarm_id,
+                        &worker_name,
+                        event,
+                        &mut updates_since_persist,
+                        &reply_text,
+                    )
                     .await;
             }
         })
@@ -3539,6 +3899,7 @@ impl CollabBroker {
         worker_name: &str,
         event: AcpUpdateEvent,
         updates_since_persist: &mut usize,
+        reply_text: &StdMutex<String>,
     ) {
         let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
             return;
@@ -3558,6 +3919,12 @@ impl CollabBroker {
                 AcpUpdateEvent::AgentMessageChunk { text, .. } => {
                     if !text.is_empty() {
                         let (entry, append) = append_or_push_text_entry(worker, "message", &text);
+                        let mut reply = reply_text.lock().unwrap();
+                        if append {
+                            reply.push_str(&text);
+                        } else {
+                            *reply = text;
+                        }
                         emitted_entries.push((entry, append));
                         *updates_since_persist += 1;
                         if *updates_since_persist >= 24 {
@@ -3813,7 +4180,8 @@ impl CollabBroker {
         handle: &Arc<LiveWorkerHandle>,
         role_contract: &str,
         user_message: &str,
-        recent_board: &[String],
+        base_startup_context: Option<&str>,
+        fork_fallback_context: Option<&str>,
         is_initial_turn: bool,
         expected_gen: u64,
     ) -> Result<TurnFinish> {
@@ -3823,34 +4191,100 @@ impl CollabBroker {
             handle.external_session_id.lock().unwrap().clone()
         };
 
-        let prompt_text = if is_initial_turn || prev_sid.is_none() {
-            format_turn_prompt(Some(role_contract), user_message, recent_board)
-        } else {
-            format_turn_prompt(None, user_message, &[])
-        };
-
-        let preset_claude_sid = if handle.launch.protocol == "native_claude" && prev_sid.is_none() {
-            Some(Uuid::new_v4().to_string())
+        let fork_source = if is_initial_turn && prev_sid.is_none() {
+            handle.fork_source_session.clone()
         } else {
             None
         };
-        let worker_full_access = worker.full_access;
-        let args = build_native_worker_args(
-            &handle.launch.protocol,
-            worker,
-            prev_sid.as_deref(),
-            worker_full_access,
-            preset_claude_sid.as_deref(),
-        )?;
+        let mut fork_sid = match (handle.launch.protocol.as_str(), fork_source) {
+            ("native_claude", Some((src_provider, sid)))
+                if src_provider == "claude" && !sid.trim().is_empty() =>
+            {
+                Some(sid)
+            }
+            ("native_codex", Some((src_provider, sid)))
+                if src_provider == "codex" && !sid.trim().is_empty() =>
+            {
+                Some(sid)
+            }
+            _ => None,
+        };
+        loop {
+            if handle.is_turn_cancelled(expected_gen) {
+                return Ok(TurnFinish::Cancelled);
+            }
+            let effective_startup_context = combine_startup_context(
+                base_startup_context,
+                fork_sid
+                    .is_none()
+                    .then_some(fork_fallback_context)
+                    .flatten(),
+            );
+            let prompt_text = if is_initial_turn || prev_sid.is_none() {
+                format_turn_prompt(
+                    Some(role_contract),
+                    user_message,
+                    effective_startup_context.as_deref(),
+                )
+            } else {
+                format_turn_prompt(None, user_message, None)
+            };
 
-        if let Some(sid) = preset_claude_sid {
-            handle.record_claude_session(sid.clone());
-            *handle.external_session_id.lock().unwrap() = Some(sid.clone());
-            self.update_worker_session_meta(swarm_id, &worker.name, Some(sid), Vec::new())
-                .await;
+            let preset_claude_sid = if handle.launch.protocol == "native_claude"
+                && prev_sid.is_none()
+                && fork_sid.is_none()
+            {
+                Some(Uuid::new_v4().to_string())
+            } else {
+                None
+            };
+            let worker_full_access = worker.full_access;
+            let args = build_native_worker_args(
+                &handle.launch.protocol,
+                worker,
+                prev_sid.as_deref(),
+                fork_sid.as_deref(),
+                worker_full_access,
+                preset_claude_sid.as_deref(),
+            )?;
+
+            if let Some(sid) = &preset_claude_sid {
+                handle.record_claude_session(sid);
+            }
+            let forked = (is_initial_turn && worker.context_mode.as_deref() == Some("fork"))
+                .then_some(fork_sid.is_some());
+            match self
+                .run_native_attempt(
+                    swarm_id,
+                    worker,
+                    handle,
+                    &args,
+                    prompt_text,
+                    fork_sid.as_deref(),
+                    forked,
+                    expected_gen,
+                )
+                .await?
+            {
+                NativeAttempt::ForkRejected => fork_sid = None,
+                NativeAttempt::Finished(finish) => return Ok(finish),
+            }
         }
+    }
 
-        let (program, resolved_args) = resolve_spawn_command(&handle.launch.executable, &args);
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_attempt(
+        &self,
+        swarm_id: &str,
+        worker: &SwarmWorker,
+        handle: &Arc<LiveWorkerHandle>,
+        args: &[String],
+        prompt_text: String,
+        fork_source: Option<&str>,
+        forked: Option<bool>,
+        expected_gen: u64,
+    ) -> Result<NativeAttempt> {
+        let (program, resolved_args) = resolve_spawn_command(&handle.launch.executable, args);
         let mut cmd = Command::new(&program);
         cmd.args(&resolved_args)
             .current_dir(&worker.cwd)
@@ -3888,6 +4322,9 @@ impl CollabBroker {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         *handle.native_cancel.lock().unwrap() = Some(stop_tx.clone());
+        if handle.is_turn_cancelled(expected_gen) {
+            let _ = stop_tx.send(true);
+        }
 
         // Write prompt via stdin and close stdin cleanly so CLI executes immediately.
         let prompt_bytes = prompt_text.into_bytes();
@@ -3910,31 +4347,48 @@ impl CollabBroker {
             lines.join("\n")
         });
 
-        let entries_before = self.worker_entry_count(swarm_id, &worker.name).await;
         let broker = self.clone();
         let sw_id = swarm_id.to_string();
         let w_name = worker.name.clone();
-        let protocol = handle.launch.protocol.clone();
         let handle_for_out = handle.clone();
+        let source = fork_source.map(str::to_owned);
 
         let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut final_result_text: Option<String> = None;
-            while let Ok(Some(line)) =
-                read_bounded_ndjson_line(&mut reader, MAX_BROKER_FRAME_BYTES).await
+            let mut saw_activity = false;
+            let mut fork_rejected = false;
+            while let Some(line) =
+                read_bounded_ndjson_line(&mut reader, MAX_BROKER_FRAME_BYTES).await?
             {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                let parsed = serde_json::from_str::<Value>(trimmed).ok();
+                if source.is_some()
+                    && handle_for_out.launch.protocol == "native_claude"
+                    && parsed.as_ref().is_some_and(claude_fork_target_missing)
+                {
+                    fork_rejected = true;
+                    continue;
+                }
+                saw_activity = true;
                 if let Some(res_text) = broker
-                    .apply_native_stdout_line(&sw_id, &w_name, &protocol, &handle_for_out, trimmed)
+                    .apply_native_stdout_line(
+                        &sw_id,
+                        &w_name,
+                        &handle_for_out,
+                        trimmed,
+                        parsed,
+                        forked,
+                    )
                     .await
                 {
                     final_result_text = Some(res_text);
                 }
             }
-            final_result_text
+            Ok::<_, Error>((final_result_text, saw_activity, fork_rejected))
         });
 
         let sup_res =
@@ -3942,11 +4396,11 @@ impl CollabBroker {
         *handle.native_cancel.lock().unwrap() = None;
 
         let _ = stdin_task.await;
-        let result_text = stdout_task.await.ok().flatten();
+        let stdout_result = stdout_task.await;
         let stderr_text = stderr_task.await.unwrap_or_default();
 
         if handle.is_turn_cancelled(expected_gen) {
-            return Ok(TurnFinish::Cancelled);
+            return Ok(NativeAttempt::Finished(TurnFinish::Cancelled));
         }
 
         let status = match sup_res {
@@ -3967,8 +4421,18 @@ impl CollabBroker {
             }
         };
 
+        let (result_text, saw_activity, fork_rejected) =
+            stdout_result.map_err(|err| Error::Other(format!("native worker stdout: {err}")))??;
         let exit_code = status.code().unwrap_or(-1);
         if exit_code != 0 {
+            if let Some(sid) = fork_source {
+                if !saw_activity
+                    && (fork_rejected
+                        || native_fork_startup_error(&handle.launch.protocol, sid, &stderr_text))
+                {
+                    return Ok(NativeAttempt::ForkRejected);
+                }
+            }
             let err_tail = if stderr_text.trim().is_empty() {
                 format!("{} CLI exited with code {exit_code}", worker.provider)
             } else {
@@ -3981,24 +4445,29 @@ impl CollabBroker {
             return Err(Error::Other(err_tail));
         }
 
-        let reply_text = result_text.or(self
-            .extract_worker_reply_since(swarm_id, &worker.name, entries_before)
-            .await);
-        Ok(TurnFinish::Completed { reply_text })
+        if fork_source.is_some() && handle.external_session_id.lock().unwrap().is_none() {
+            return Err(Error::Other(
+                "native fork did not report a distinct child session".into(),
+            ));
+        }
+        Ok(NativeAttempt::Finished(TurnFinish::Completed {
+            reply_text: result_text,
+        }))
     }
 
     async fn apply_native_stdout_line(
         &self,
         swarm_id: &str,
         worker_name: &str,
-        protocol: &str,
         handle: &Arc<LiveWorkerHandle>,
         line: &str,
+        parsed: Option<Value>,
+        forked: Option<bool>,
     ) -> Option<String> {
         let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
             return None;
         };
-        let parsed = serde_json::from_str::<Value>(line).ok();
+        let protocol = handle.launch.protocol.as_str();
 
         let mut new_entries: Vec<(NormalizedEntry, bool)> = Vec::new();
         let mut updated_worker: Option<SwarmWorker> = None;
@@ -4010,17 +4479,52 @@ impl CollabBroker {
                 return None;
             };
 
+            if let Some(event) = parsed.as_ref() {
+                let sid = match (protocol, event["type"].as_str()) {
+                    ("native_codex", Some("thread.started")) => event["thread_id"].as_str(),
+                    ("native_claude", Some("system")) if event["subtype"] == "init" => {
+                        event["session_id"].as_str()
+                    }
+                    ("native_claude", Some("result")) if event["is_error"] != true => {
+                        event["session_id"].as_str()
+                    }
+                    ("native_opencode", _) => event
+                        .get("sessionID")
+                        .or_else(|| event.get("sessionId"))
+                        .or_else(|| event.get("session_id"))
+                        .and_then(Value::as_str),
+                    _ => None,
+                };
+                let child_sid = sid.filter(|s| {
+                    !s.is_empty()
+                        && (protocol != "native_claude" || Uuid::parse_str(s).is_ok())
+                        && !handle
+                            .fork_source_session
+                            .as_ref()
+                            .is_some_and(|(provider, source)| {
+                                provider == &worker.provider && s.eq_ignore_ascii_case(source)
+                            })
+                });
+                if let Some(sid) = child_sid {
+                    if protocol == "native_claude" {
+                        handle.record_claude_session(sid);
+                    }
+                    if worker.external_session_id.as_deref() != Some(sid)
+                        || (forked.is_some() && worker.forked != forked)
+                    {
+                        *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
+                        worker.external_session_id = Some(sid.to_string());
+                        if forked.is_some() {
+                            worker.forked = forked;
+                        }
+                        updated_worker = Some(worker.clone());
+                    }
+                }
+            }
             match (protocol, parsed) {
                 ("native_codex", Some(val)) => {
                     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                     match ev_type {
-                        "thread.started" => {
-                            if let Some(tid) = val.get("thread_id").and_then(Value::as_str) {
-                                *handle.external_session_id.lock().unwrap() = Some(tid.to_string());
-                                worker.external_session_id = Some(tid.to_string());
-                                updated_worker = Some(worker.clone());
-                            }
-                        }
                         "item.completed" | "item.updated" | "item.started" => {
                             if let Some(item) = val.get("item") {
                                 let item_type =
@@ -4147,14 +4651,6 @@ impl CollabBroker {
                 ("native_claude", Some(val)) => {
                     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                     match ev_type {
-                        "system" => {
-                            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
-                                handle.record_claude_session(sid.to_string());
-                                *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
-                                worker.external_session_id = Some(sid.to_string());
-                                updated_worker = Some(worker.clone());
-                            }
-                        }
                         "assistant" => {
                             if let Some(blocks) =
                                 val.pointer("/message/content").and_then(Value::as_array)
@@ -4271,11 +4767,6 @@ impl CollabBroker {
                             }
                         }
                         "result" => {
-                            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
-                                handle.record_claude_session(sid.to_string());
-                                *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
-                                worker.external_session_id = Some(sid.to_string());
-                            }
                             if let Some(res) = val.get("result").and_then(Value::as_str) {
                                 if !res.trim().is_empty() {
                                     result_text = Some(res.to_string());
@@ -4303,16 +4794,6 @@ impl CollabBroker {
                     }
                 }
                 ("native_opencode", Some(val)) => {
-                    if let Some(sid) = val
-                        .get("sessionID")
-                        .or_else(|| val.get("sessionId"))
-                        .or_else(|| val.get("session_id"))
-                        .and_then(Value::as_str)
-                    {
-                        *handle.external_session_id.lock().unwrap() = Some(sid.to_string());
-                        worker.external_session_id = Some(sid.to_string());
-                        updated_worker = Some(worker.clone());
-                    }
                     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                     if let Some(text) = val
                         .pointer("/part/text")
@@ -4392,6 +4873,7 @@ impl CollabBroker {
         worker_name: &str,
         external_session_id: Option<String>,
         config_options: Vec<WorkerConfigOption>,
+        forked: Option<bool>,
     ) {
         let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
             return;
@@ -4403,6 +4885,9 @@ impl CollabBroker {
             };
             if let Some(sid) = external_session_id {
                 worker.external_session_id = Some(sid);
+            }
+            if forked.is_some() {
+                worker.forked = forked;
             }
             if !config_options.is_empty() {
                 for opt in &config_options {
@@ -4420,48 +4905,17 @@ impl CollabBroker {
             worker: updated,
         });
     }
+}
 
-    async fn worker_entry_count(&self, swarm_id: &str, worker_name: &str) -> usize {
-        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
-            return 0;
-        };
-        let guard = swarm_arc.lock().await;
-        guard
-            .workers
-            .iter()
-            .find(|w| w.name == worker_name)
-            .map_or(0, |w| w.entries.len())
-    }
-
-    async fn extract_worker_reply_since(
-        &self,
-        swarm_id: &str,
-        worker_name: &str,
-        entries_before: usize,
-    ) -> Option<String> {
-        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
-            return None;
-        };
-        let guard = swarm_arc.lock().await;
-        let worker = guard.workers.iter().find(|w| w.name == worker_name)?;
-        let slice = if entries_before <= worker.entries.len() {
-            &worker.entries[entries_before..]
-        } else {
-            &worker.entries[..]
-        };
-        let texts: Vec<&str> = slice
-            .iter()
-            .filter(|e| e.kind == "message")
-            .filter_map(|e| e.text.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if texts.is_empty() {
-            None
-        } else {
-            Some(texts.join("\n"))
-        }
-    }
+fn current_worker_reply(worker: &SwarmWorker) -> Option<&str> {
+    worker
+        .entries
+        .iter()
+        .rev()
+        .take_while(|entry| entry.seq > worker.turn_start_seq)
+        .filter(|entry| entry.kind == "message")
+        .filter_map(|entry| entry.text.as_deref().map(str::trim))
+        .find(|text| !text.is_empty())
 }
 
 enum TurnFinish {
@@ -4469,31 +4923,529 @@ enum TurnFinish {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpSessionOrigin {
+    Fresh,
+    Resumed,
+    Forked,
+}
+
+enum NativeAttempt {
+    Finished(TurnFinish),
+    ForkRejected,
+}
+
+fn claude_fork_target_missing(event: &Value) -> bool {
+    event["type"] == "result"
+        && event["is_error"] == true
+        && event["num_turns"] == 0
+        && event["startup_failure_reason"] == "resume_target_not_found"
+}
+
+// Only CLI diagnostics emitted before a turn starts may trigger a fresh dispatch.
+fn native_fork_startup_error(protocol: &str, source: &str, stderr: &str) -> bool {
+    let sid = source.to_ascii_lowercase();
+    stderr.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        match protocol {
+            "native_codex" => {
+                let rejection = line.strip_prefix("error: thread/fork: thread/fork failed: ");
+                line == "error: unrecognized subcommand 'fork'"
+                    || rejection.is_some_and(|reason| {
+                        reason == format!("no rollout found for thread id {sid} (code -32600)")
+                            || reason == format!("invalid paginated history lineage for {sid}: missing source rollout (code -32600)")
+                    })
+            }
+            "native_claude" => {
+                line == "error: unknown option '--fork-session'"
+                    || line.strip_prefix("error: ").unwrap_or(&line) == format!("no conversation found with session id: {sid}")
+            }
+            _ => false,
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Standalone Helpers
 // ---------------------------------------------------------------------------
 
+fn normalize_context_mode(raw: Option<&str>) -> Result<String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok("handoff".into()),
+        Some(val) => {
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "handoff" | "minimal" | "fork" => Ok(lower),
+                _ => Err(Error::Other(format!(
+                    "invalid contextMode '{val}'; expected handoff, minimal, or fork"
+                ))),
+            }
+        }
+    }
+}
+
+fn clean_evidence_refs(raw: Option<Vec<String>>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw.unwrap_or_default() {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn clean_context_seqs(raw: Option<Vec<u64>>) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for seq in raw.unwrap_or_default() {
+        if seq > 0 && seen.insert(seq) {
+            out.push(seq);
+        }
+    }
+    out
+}
+
+fn has_board_tag(msg: &BoardMessage, tag: &str) -> bool {
+    msg.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+}
+
+fn format_tag_suffix(tags: &[String]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        let joined = tags
+            .iter()
+            .map(|t| format!("[{t}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(" {joined}")
+    }
+}
+
+fn compact_one_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoardAccess {
+    Mcp,
+    SpillFile,
+    Inline,
+}
+
+impl BoardAccess {
+    fn for_worker(worker: &SwarmWorker) -> Self {
+        if worker.protocol == "acp" {
+            Self::Mcp
+        } else if worker.full_access {
+            Self::SpillFile
+        } else {
+            Self::Inline
+        }
+    }
+
+    fn reference(self, msg: &BoardMessage) -> String {
+        match (self, msg.spill_path.as_deref()) {
+            (Self::Mcp, Some(path)) => {
+                format!("call swarm_board_read(seqs=[{}]) or read {path}", msg.seq)
+            }
+            (Self::Mcp, None) => format!("call swarm_board_read(seqs=[{}])", msg.seq),
+            (Self::SpillFile, Some(path)) => format!("read {path}"),
+            _ => format!("ask @coordinator for #{}", msg.seq),
+        }
+    }
+}
+
+fn format_inline_or_spill(msg: &BoardMessage, access: BoardAccess) -> String {
+    let tag_suffix = format_tag_suffix(&msg.tags);
+    if msg.text.chars().count() <= INLINE_BOARD_MSG_MAX_CHARS
+        || access == BoardAccess::Inline
+        || (access == BoardAccess::SpillFile && msg.spill_path.is_none())
+    {
+        format!("#{} {}{}: {}", msg.seq, msg.author, tag_suffix, msg.text)
+    } else {
+        let excerpt = truncate_chars(&msg.text, INLINE_SPILL_EXCERPT_CHARS);
+        format!(
+            "#{} {}{}: {}\n[Full text: {}]",
+            msg.seq,
+            msg.author,
+            tag_suffix,
+            excerpt,
+            access.reference(msg)
+        )
+    }
+}
+
+fn format_handoff_attachments<F>(
+    board: &[BoardMessage],
+    context_note: Option<&str>,
+    evidence_refs: &[String],
+    context_seqs: &[u64],
+    skip_seq: Option<u64>,
+    access: BoardAccess,
+    mut spill_note: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(note) = context_note.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = if access != BoardAccess::Inline
+            && note.chars().count() > HANDOFF_NOTE_INLINE_MAX_CHARS
+        {
+            spill_note(note)
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            let excerpt = truncate_chars(note, HANDOFF_NOTE_INLINE_MAX_CHARS);
+            sections.push(format!(
+                "Confirmed handoff note:\n{excerpt}\n[Full handoff note spilled: read {path}]"
+            ));
+        } else {
+            sections.push(format!("Confirmed handoff note:\n{note}"));
+        }
+    }
+
+    if !evidence_refs.is_empty() {
+        let bullets = evidence_refs
+            .iter()
+            .map(|r| format!("- {r}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "Traceable evidence references (read on demand):\n{bullets}"
+        ));
+    }
+
+    if !context_seqs.is_empty() {
+        let mut seen = HashSet::new();
+        let mut pinned = Vec::new();
+        for &seq in context_seqs {
+            if Some(seq) == skip_seq || !seen.insert(seq) {
+                continue;
+            }
+            if let Some(msg) = board.iter().find(|m| m.seq == seq) {
+                pinned.push(format_inline_or_spill(msg, access));
+            } else {
+                pinned.push(format!("#{seq}: referenced board message not found"));
+            }
+        }
+        if !pinned.is_empty() {
+            sections.push(format!("Referenced conclusions:\n{}", pinned.join("\n")));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+fn build_fork_fallback_handoff(swarm: &SwarmSession, worker: &SwarmWorker) -> Option<String> {
+    if worker.context_mode.as_deref() != Some("fork") {
+        return None;
+    }
+    let Some(src_name) = worker.forked_from.as_deref() else {
+        return Some(format!(
+            "Fork fallback handoff:\n- Native session fork was unavailable for provider `{}`; rely on the confirmed swarm digest, handoff note, and evidence references above.",
+            worker.provider
+        ));
+    };
+
+    let Some(src) = swarm.workers.iter().find(|w| w.name == src_name) else {
+        return None;
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(summary) = src
+        .last_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "- Last summary: {}",
+            truncate_chars(summary, HANDOFF_NOTE_INLINE_MAX_CHARS)
+        ));
+    }
+
+    if let Some(latest_result) =
+        swarm.board.iter().rev().find(|m| {
+            m.author == src.name && (has_board_tag(m, "RESULT") || has_board_tag(m, "DONE"))
+        })
+    {
+        let reference = BoardAccess::for_worker(worker).reference(latest_result);
+        if lines.is_empty() {
+            lines.push(format!(
+                "- Latest result #{}: {} ({reference})",
+                latest_result.seq,
+                compact_one_line(&latest_result.text, DIGEST_ITEM_MAX_CHARS),
+            ));
+        } else {
+            lines.push(format!(
+                "- Latest result: #{} ({reference})",
+                latest_result.seq
+            ));
+        }
+    }
+
+    if !src.changed_files.is_empty() {
+        let paths = src
+            .changed_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- Changed files: {paths}"));
+    }
+
+    if lines.is_empty() {
+        lines.push(format!(
+            "- Native session fork was unavailable; @{src_name} has no completed summary or changed files yet."
+        ));
+    }
+
+    Some(format!(
+        "Fork fallback handoff from @{src_name}:\n{}",
+        lines.join("\n")
+    ))
+}
+
+fn build_startup_context<F>(
+    swarm: &SwarmSession,
+    worker: &SwarmWorker,
+    dispatch_seq: Option<u64>,
+    include_attachments: bool,
+    mut write_spill: F,
+) -> Option<String>
+where
+    F: FnMut(&str, &str) -> Option<String>,
+{
+    let mode = worker
+        .context_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("handoff");
+
+    let mut sections: Vec<String> = Vec::new();
+
+    // Section 1 (handoff note + evidence refs) & Section 2 (pinned contextSeqs):
+    // always included in ANY mode when non-empty.
+    if include_attachments {
+        let note_spill_name = if dispatch_seq.is_some() {
+            format!("handoff-{}.md", worker.name)
+        } else {
+            format!("handoff-{}-seq-{}.md", worker.name, swarm.last_seq)
+        };
+        if let Some(attached) = format_handoff_attachments(
+            &swarm.board,
+            worker.context_note.as_deref(),
+            &worker.evidence_refs,
+            &worker.context_seqs,
+            dispatch_seq,
+            BoardAccess::for_worker(worker),
+            |content| write_spill(&note_spill_name, content),
+        ) {
+            sections.push(attached);
+        }
+    }
+
+    // Section 3 — Confirmed Swarm Decisions & Results Digest (skipped in `minimal` mode).
+    if mode != "minimal" {
+        let mut excluded: HashSet<u64> = worker.context_seqs.iter().copied().collect();
+        if let Some(seq) = dispatch_seq {
+            excluded.insert(seq);
+        }
+
+        let mut decisions: Vec<&BoardMessage> = Vec::new();
+        let mut peer_results: Vec<&BoardMessage> = Vec::new();
+
+        for m in &swarm.board {
+            if excluded.contains(&m.seq) {
+                continue;
+            }
+            if has_board_tag(m, "DECISION") {
+                decisions.push(m);
+            } else if m.author == "coordinator" {
+                // Exclude unrelated coordinator task dispatches (without DECISION tag).
+                continue;
+            } else if m.author != worker.name
+                && (has_board_tag(m, "RESULT") || has_board_tag(m, "DONE"))
+            {
+                peer_results.push(m);
+            }
+        }
+
+        let selected_decisions: Vec<&BoardMessage> = if decisions.len() <= 6 {
+            decisions
+        } else {
+            let mut kept = Vec::with_capacity(6);
+            kept.extend_from_slice(&decisions[..2]);
+            kept.extend_from_slice(&decisions[decisions.len() - 4..]);
+            kept
+        };
+
+        let selected_results: &[&BoardMessage] = if peer_results.len() <= 4 {
+            &peer_results
+        } else {
+            &peer_results[peer_results.len() - 4..]
+        };
+
+        let mut digest_lines: Vec<String> = Vec::new();
+        for m in selected_decisions {
+            let gist = compact_one_line(&m.text, DIGEST_ITEM_MAX_CHARS);
+            let spill_hint = m
+                .spill_path
+                .as_deref()
+                .map(|p| format!(" (full: {p})"))
+                .unwrap_or_default();
+            digest_lines.push(format!(
+                "- #{} {} [DECISION]: {}{}",
+                m.seq, m.author, gist, spill_hint
+            ));
+        }
+        for m in selected_results {
+            let label = if has_board_tag(m, "RESULT") {
+                "RESULT"
+            } else {
+                "DONE"
+            };
+            let gist = compact_one_line(&m.text, DIGEST_ITEM_MAX_CHARS);
+            let files_hint = swarm
+                .workers
+                .iter()
+                .find(|w| w.name == m.author && !w.changed_files.is_empty())
+                .map(|w| {
+                    let count = w.changed_files.len();
+                    if count == 1 {
+                        " (1 changed file)".to_string()
+                    } else {
+                        format!(" ({count} changed files)")
+                    }
+                })
+                .unwrap_or_default();
+            let spill_hint = m
+                .spill_path
+                .as_deref()
+                .map(|p| format!(" (full: {p})"))
+                .unwrap_or_default();
+            digest_lines.push(format!(
+                "- #{} {} [{}]: {}{}{}",
+                m.seq, m.author, label, gist, files_hint, spill_hint
+            ));
+        }
+
+        if !digest_lines.is_empty() {
+            digest_lines.push(match BoardAccess::for_worker(worker) {
+                BoardAccess::Mcp => "For full detail on any #seq, call swarm_board_read(seqs=[...]) or open its spill file.",
+                _ => "For more detail, request the relevant #seq from @coordinator.",
+            }.into());
+            sections.push(format!(
+                "Confirmed swarm decisions & results digest:\n{}",
+                digest_lines.join("\n")
+            ));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+fn combine_startup_context(base: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    match (
+        base.map(str::trim).filter(|s| !s.is_empty()),
+        fallback.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn format_unread_board_prompt(
     board: &[BoardMessage],
-    worker_name: &str,
+    worker: &SwarmWorker,
     last_seen: u64,
     up_to_seq: u64,
 ) -> String {
-    let unread: Vec<String> = board
+    let worker_name = worker.name.as_str();
+    let minimal = worker.context_mode.as_deref() == Some("minimal");
+    let access = BoardAccess::for_worker(worker);
+    let mut direct_relevant: Vec<String> = Vec::new();
+    let mut peer_results: Vec<&BoardMessage> = Vec::new();
+
+    for m in board
         .iter()
-        .filter(|m| m.seq > last_seen && m.seq <= up_to_seq)
-        .map(|m| format!("#{} {}: {}", m.seq, m.author, m.text))
-        .collect();
-    if unread.is_empty() {
-        format!(
-            "You (@{worker_name}) were mentioned on the shared board. Please review and respond."
-        )
-    } else {
-        format!(
-            "New shared board messages mentioning @{worker_name}:\n{}\n\nPlease review and reply concisely.",
-            unread.join("\n")
-        )
+        .filter(|m| m.seq > last_seen && m.seq <= up_to_seq && m.author != worker_name)
+    {
+        let mentions_me = m
+            .mentions
+            .iter()
+            .any(|target| target == worker_name || target == "all");
+        let replies_to_me = m.reply_to_seq.is_some_and(|reply_seq| {
+            board
+                .iter()
+                .any(|orig| orig.seq == reply_seq && orig.author == worker_name)
+        });
+        let is_decision = has_board_tag(m, "DECISION");
+
+        if mentions_me || replies_to_me || (!minimal && is_decision) {
+            direct_relevant.push(format_inline_or_spill(m, access));
+        } else if !minimal && (has_board_tag(m, "RESULT") || has_board_tag(m, "DONE")) {
+            peer_results.push(m);
+        }
     }
+
+    let start = peer_results.len().saturating_sub(4);
+    let peer_index: Vec<String> = peer_results[start..]
+        .iter()
+        .map(|m| {
+            let label = if has_board_tag(m, "RESULT") {
+                "RESULT"
+            } else {
+                "DONE"
+            };
+            let gist = compact_one_line(&m.text, WAKEUP_PEER_INDEX_MAX_CHARS);
+            let spill_hint = format!(" (full: {})", access.reference(m));
+            format!(
+                "- #{} {} [{}]: {}{}",
+                m.seq, m.author, label, gist, spill_hint
+            )
+        })
+        .collect();
+
+    if direct_relevant.is_empty() && peer_index.is_empty() {
+        return format!(
+            "You (@{worker_name}) were mentioned on the shared board. Please review and respond."
+        );
+    }
+
+    let mut sections = Vec::new();
+    if !direct_relevant.is_empty() {
+        sections.push(format!(
+            "New shared board messages relevant to @{worker_name}:\n{}",
+            direct_relevant.join("\n")
+        ));
+    }
+    if !peer_index.is_empty() {
+        sections.push(format!(
+            "Other unread peer results:\n{}",
+            peer_index.join("\n")
+        ));
+    }
+    sections.push("Please review and reply concisely.".to_string());
+    sections.join("\n\n")
 }
 
 fn resolve_worker_policy(
@@ -4581,6 +5533,7 @@ fn build_native_worker_args(
     protocol: &str,
     worker: &SwarmWorker,
     prev_sid: Option<&str>,
+    fork_sid: Option<&str>,
     worker_full_access: bool,
     new_claude_sid: Option<&str>,
 ) -> Result<Vec<String>> {
@@ -4600,7 +5553,9 @@ fn build_native_worker_args(
                 };
                 args.extend(["--sandbox".into(), sandbox.into()]);
             }
-            if prev_sid.is_some() {
+            if fork_sid.is_some() {
+                args.push("fork".into());
+            } else if prev_sid.is_some() {
                 args.push("resume".into());
             } else {
                 args.extend(["--cd".into(), worker.cwd.clone()]);
@@ -4609,7 +5564,7 @@ fn build_native_worker_args(
             if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
                 args.extend(["--model".into(), model.into()]);
             }
-            if let Some(thread_id) = prev_sid {
+            if let Some(thread_id) = fork_sid.or(prev_sid) {
                 args.push(thread_id.into());
             }
             args.push("-".into());
@@ -4634,7 +5589,9 @@ fn build_native_worker_args(
                 "--permission-mode".into(),
                 perm_mode.into(),
             ]);
-            if let Some(sid) = prev_sid {
+            if let Some(sid) = fork_sid {
+                args.extend(["--resume".into(), sid.to_string(), "--fork-session".into()]);
+            } else if let Some(sid) = prev_sid {
                 args.extend(["--resume".into(), sid.to_string()]);
             } else if let Some(sid) = new_claude_sid {
                 args.extend(["--session-id".into(), sid.to_string()]);
@@ -4730,8 +5687,19 @@ fn build_workflow_hint(settings: &CollabRuntimeSettings) -> String {
     } else {
         "Read-only / plan mode: workers default to writeAllowed=false & read_only for analysis and review only."
     };
+    let dispatch = if settings.delegate_execution {
+        format!("DELEGATE MODE: dispatch a lead worker (name \"lead\", provider \"{}\") via swarm_add_worker with the request and relevant conversation context. The lead owns planning and execution within its grant. It may post a [DECISION] plan for parallel scopes. Dispatch remaining scopes from that plan and send rework to the owning worker.", settings.default_provider)
+    } else {
+        "Split disjoint scopes and dispatch via swarm_add_worker with the task and relevant conversation context.".into()
+    };
+    let acceptance = if effective.write_allowed {
+        format!("Independently review diffs and verify with {verify}. Merge accepted worktrees with {merge} and re-verify in the target checkout. Shared-workspace workers need no merge.")
+    } else {
+        "Keep every assignment read-only. Review the findings and return them to the user.".into()
+    };
+    let context_rules = "Context handoff rules: (1) Reuse the original worker via swarm_send for follow-up questions/rework on the same task instead of spawning a duplicate worker. (2) For related downstream tasks, pass confirmed conclusions + traceable evidence (contextNote <= 150 words + evidenceRefs + contextSeqs) so new workers do not re-read the same files. (3) Reserve contextMode=\"fork\" (+ forkFromWorker) for tasks that genuinely share a large warm history; keep independent verifiers on contextMode=\"minimal\" so they check raw evidence independently.";
     format!(
-        "{perm_summary} Router-Worker loop: split disjoint file scopes -> dispatch via swarm_add_worker -> swarm_wait(waitForIdle=true) -> independently review diffs & verify with {verify} -> challenge defects via swarm_send(challenge=true, max {} rounds) -> merge accepted worktree changes with {merge} -> re-verify in the target checkout. Shared-workspace workers need no merge.",
+        "{perm_summary} {dispatch} Call swarm_wait(waitForIdle=true) until the workers finish or need attention. On timeout, check workersSummary and pendingPermissions before waiting again. {acceptance} Challenge defects via swarm_send(challenge=true, max {} rounds). {context_rules}",
         settings.max_challenge_rounds
     )
 }
@@ -4907,7 +5875,7 @@ fn append_or_push_text_entry(
     delta: &str,
 ) -> (NormalizedEntry, bool) {
     if let Some(last) = worker.entries.last_mut() {
-        if last.kind == kind {
+        if last.kind == kind && last.seq > worker.turn_start_seq {
             let existing = last.text.get_or_insert_with(String::new);
             if existing.len() < MAX_ENTRY_TEXT_CHARS {
                 existing.push_str(delta);
@@ -5067,9 +6035,9 @@ fn build_worker_system_contract(
     };
 
     let reporting_note = if has_board_mcp {
-        "Use `swarm_board_post` only when you have a meaningful result or blocker (avoid status chatter). Start your final report to `@coordinator` with `[RESULT]` (listing changed files, key decisions, and verification results) or `[QUESTION]` if blocked. You may also use `swarm_board_read` / `swarm_status`. Do NOT attempt to spawn sub-workers."
+        "Use `swarm_board_post` only when you have a meaningful result or blocker (avoid status chatter). Start your final report to `@coordinator` with `[RESULT]` structured concisely as: conclusion + traceable evidence (`file:line` / key events / changed files) + verification status so downstream handoffs stay lean (or `[QUESTION]` if blocked). You may also use `swarm_board_read` (including `seqs=[...]` for spilled details) / `swarm_status`. Do NOT attempt to spawn sub-workers."
     } else {
-        "Avoid unnecessary chatter. Start your final reply to `@coordinator` with `[RESULT]` summarizing changed files, key decisions, and verification results (or `[QUESTION]` if blocked)."
+        "Avoid unnecessary chatter. Start your final reply to `@coordinator` with `[RESULT]` structured concisely as: conclusion + traceable evidence (`file:line` / key events / changed files) + verification status so downstream handoffs stay lean (or `[QUESTION]` if blocked)."
     };
 
     format!(
@@ -5094,16 +6062,17 @@ fn build_worker_system_contract(
     )
 }
 
-fn format_turn_prompt(contract: Option<&str>, message: &str, recent_board: &[String]) -> String {
+fn format_turn_prompt(
+    contract: Option<&str>,
+    message: &str,
+    startup_context: Option<&str>,
+) -> String {
     let mut parts = Vec::new();
     if let Some(header) = contract {
         parts.push(header.to_string());
     }
-    if !recent_board.is_empty() {
-        parts.push(format!(
-            "Recent shared board context:\n{}",
-            recent_board.join("\n")
-        ));
+    if let Some(ctx) = startup_context.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(ctx.to_string());
     }
     parts.push(format!("Task / Message:\n{message}"));
     parts.join("\n\n")
@@ -5124,6 +6093,9 @@ fn summarize_workers(workers: &[SwarmWorker]) -> Vec<Value> {
                 "worktreeBranch": w.worktree_branch,
                 "writeAllowed": w.write_allowed,
                 "model": w.model,
+                "contextMode": w.context_mode,
+                "forkedFrom": w.forked_from,
+                "forked": w.forked,
                 "challengeRound": w.challenge_round,
                 "changedFilesCount": if w.workspace_mode == "worktree" { w.changed_files.len() } else { 0 },
                 "sharedWorkspaceChangedFilesCount": if w.workspace_mode == "inherit" { w.changed_files.len() } else { 0 },
@@ -5154,8 +6126,22 @@ fn summarize_swarm(swarm: &SwarmSession) -> Value {
 }
 
 fn build_wait_payload(swarm: &SwarmSession, since_seq: u64, timed_out: bool) -> Value {
-    let new_messages: Vec<&BoardMessage> =
-        swarm.board.iter().filter(|m| m.seq > since_seq).collect();
+    let new_messages: Vec<_> = swarm
+        .board
+        .iter()
+        .filter(|m| m.seq > since_seq)
+        .map(|m| {
+            let mut item = json!(m);
+            if m.text.chars().count() > INLINE_BOARD_MSG_MAX_CHARS {
+                item["text"] = json!(format!(
+                    "{}\n[Full text: {}]",
+                    truncate_chars(&m.text, INLINE_SPILL_EXCERPT_CHARS),
+                    BoardAccess::Mcp.reference(m)
+                ));
+            }
+            item
+        })
+        .collect();
     json!({
         "swarmId": swarm.id,
         "lastSeq": swarm.last_seq,
@@ -5168,8 +6154,9 @@ fn build_wait_payload(swarm: &SwarmSession, since_seq: u64, timed_out: bool) -> 
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
         out.push_str("...<truncated>");
     }
     out
@@ -5433,6 +6420,11 @@ mod tests {
                     thought_level: None,
                     mode: Some("plan".into()),
                     clear_on_new_task: Some(false),
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -5451,6 +6443,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: Some(false),
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -5499,6 +6496,9 @@ mod tests {
                     worker_name: "reviewer-1".into(),
                     message: "Challenge round 1".into(),
                     challenge: Some(true),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5513,6 +6513,9 @@ mod tests {
                     worker_name: "reviewer-1".into(),
                     message: "Challenge round 2".into(),
                     challenge: Some(true),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5528,6 +6531,9 @@ mod tests {
                     worker_name: "reviewer-1".into(),
                     message: "Challenge round 3".into(),
                     challenge: Some(true),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5671,6 +6677,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5681,6 +6692,29 @@ mod tests {
             wait_worker_status(&broker, &swarm.id, "approver", &["waiting_permission"]).await;
         assert_eq!(waiting.pending_permissions.len(), 1);
         let req_id = waiting.pending_permissions[0].id.clone();
+        let reporter = TokenScope {
+            role: "worker".into(),
+            swarm_id: Some(swarm.id.clone()),
+            worker_name: Some("approver".into()),
+            cwd: None,
+            runtime_session_id: None,
+            settings: broker.effective_settings(Some(&swarm.id), None),
+        };
+        for (text, ok) in [("", false), ("@coordinator [STATUS] Tests started", true)] {
+            assert_eq!(
+                broker
+                    .execute_broker_action(
+                        &reporter,
+                        "swarm_board_post",
+                        json!({
+                            "swarmId": swarm.id, "text": text
+                        })
+                    )
+                    .await
+                    .is_ok(),
+                ok
+            );
+        }
         let queued = broker
             .send_to_worker(
                 CollabSendWorkerRequest {
@@ -5688,6 +6722,9 @@ mod tests {
                     worker_name: "approver".into(),
                     message: "Review the next file".into(),
                     challenge: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5709,8 +6746,25 @@ mod tests {
             .unwrap();
         assert_eq!(next["timedOut"], false);
         assert_eq!(next["allWorkersIdle"], false);
+        assert!(next["newMessages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["author"] == "approver"
+                && m["text"].as_str().unwrap().contains("hello world")));
         let next_id = next["pendingPermissions"][0]["id"].as_str().unwrap();
         assert_ne!(next_id, req_id);
+        let explicit = "@coordinator [RESULT] Second review verified";
+        broker
+            .execute_broker_action(
+                &reporter,
+                "swarm_board_post",
+                json!({
+                    "swarmId": swarm.id, "text": explicit
+                }),
+            )
+            .await
+            .unwrap();
         broker
             .resolve_permission(&swarm.id, next_id, Some("allow_once"), false)
             .await
@@ -5718,8 +6772,15 @@ mod tests {
         let done = wait_worker_status(&broker, &swarm.id, "approver", &["idle"]).await;
         assert_eq!(
             done.board.iter().filter(|m| m.author == "approver").count(),
-            2
+            3
         );
+        assert_eq!(done.workers[0].last_summary.as_deref(), Some(explicit));
+        let late = broker
+            .wait_for_board(&swarm.id, Some(done.last_seq), true, 1)
+            .await
+            .unwrap();
+        assert_eq!(late["timedOut"], false);
+        assert_eq!(late["workersSummary"][0]["lastSummary"], explicit);
         assert!(done.pending_permissions.is_empty());
 
         // Part 2: cancel_worker with pending permission MUST NOT deadlock!
@@ -5739,6 +6800,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -5781,6 +6847,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6025,6 +7096,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6067,6 +7143,9 @@ mod tests {
                     worker_name: "auto-builder".into(),
                     message: "Review the plan".into(),
                     challenge: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 Some(edits),
             )
@@ -6113,6 +7192,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6175,6 +7259,11 @@ mod tests {
             thought_level: None,
             mode: None,
             clear_on_new_task: None,
+            context_mode: None,
+            fork_from_worker: None,
+            context_note: None,
+            evidence_refs: None,
+            context_seqs: None,
         };
         let error = broker.add_worker(request.clone(), None).await.unwrap_err();
         assert!(error.to_string().contains("outside workspace"));
@@ -6332,6 +7421,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6365,6 +7459,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6443,10 +7542,17 @@ mod tests {
             full_access: false,
             permission_caveat: None,
             clear_on_new_task: false,
+            context_mode: None,
+            forked_from: None,
+            forked: None,
+            context_note: None,
+            evidence_refs: Vec::new(),
+            context_seqs: Vec::new(),
             status: "starting".into(),
             external_session_id: None,
             config_options: Vec::new(),
             entries: Vec::new(),
+            turn_start_seq: 0,
             changed_files: Vec::new(),
             change_notice: None,
             challenge_round: 0,
@@ -6635,13 +7741,13 @@ mod tests {
         // 4) Native Codex: full-access passes `--dangerously-bypass-approvals-and-sandbox` (no `--sandbox` / `-c`) on BOTH exec and resume!
         let w_full = sample_worker(true, "auto_allow", None);
         let codex_full_exec =
-            build_native_worker_args("native_codex", &w_full, None, true, None).unwrap();
+            build_native_worker_args("native_codex", &w_full, None, None, true, None).unwrap();
         assert!(codex_full_exec.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(!codex_full_exec.contains(&"--sandbox".to_string()));
         assert!(!codex_full_exec.contains(&"windows.sandbox=unelevated".to_string()));
 
         let codex_full_resume =
-            build_native_worker_args("native_codex", &w_full, Some("thread-9"), true, None)
+            build_native_worker_args("native_codex", &w_full, Some("thread-9"), None, true, None)
                 .unwrap();
         assert!(codex_full_resume.contains(&"resume".into()));
         assert!(
@@ -6652,7 +7758,7 @@ mod tests {
 
         // Non-full-access Codex uses workspace-write vs read-only sandbox.
         let codex_write_exec =
-            build_native_worker_args("native_codex", &w_full, None, false, None).unwrap();
+            build_native_worker_args("native_codex", &w_full, None, None, false, None).unwrap();
         assert!(
             !codex_write_exec.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string())
         );
@@ -6664,13 +7770,14 @@ mod tests {
 
         let w_ro = sample_worker(false, "read_only", None);
         let codex_ro_exec =
-            build_native_worker_args("native_codex", &w_ro, None, false, None).unwrap();
+            build_native_worker_args("native_codex", &w_ro, None, None, false, None).unwrap();
         let ro_pos = codex_ro_exec.iter().position(|a| a == "--sandbox").unwrap();
         assert_eq!(codex_ro_exec[ro_pos + 1], "read-only");
 
         // 5) Native Claude: full-access -> bypassPermissions, write -> acceptEdits, read-only -> plan.
         let claude_full =
-            build_native_worker_args("native_claude", &w_full, None, true, Some("sid-1")).unwrap();
+            build_native_worker_args("native_claude", &w_full, None, None, true, Some("sid-1"))
+                .unwrap();
         let pm = claude_full
             .iter()
             .position(|a| a == "--permission-mode")
@@ -6678,7 +7785,8 @@ mod tests {
         assert_eq!(claude_full[pm + 1], "bypassPermissions");
 
         let claude_edits =
-            build_native_worker_args("native_claude", &w_full, None, false, Some("sid-1")).unwrap();
+            build_native_worker_args("native_claude", &w_full, None, None, false, Some("sid-1"))
+                .unwrap();
         let pm = claude_edits
             .iter()
             .position(|a| a == "--permission-mode")
@@ -6686,7 +7794,8 @@ mod tests {
         assert_eq!(claude_edits[pm + 1], "acceptEdits");
 
         let claude_plan =
-            build_native_worker_args("native_claude", &w_ro, None, false, Some("sid-1")).unwrap();
+            build_native_worker_args("native_claude", &w_ro, None, None, false, Some("sid-1"))
+                .unwrap();
         let pm = claude_plan
             .iter()
             .position(|a| a == "--permission-mode")
@@ -6695,9 +7804,15 @@ mod tests {
 
         // Explicit worker.mode overrides automatic selection.
         let w_explicit = sample_worker(true, "auto_allow", Some("default"));
-        let claude_explicit =
-            build_native_worker_args("native_claude", &w_explicit, None, true, Some("sid-1"))
-                .unwrap();
+        let claude_explicit = build_native_worker_args(
+            "native_claude",
+            &w_explicit,
+            None,
+            None,
+            true,
+            Some("sid-1"),
+        )
+        .unwrap();
         let pm = claude_explicit
             .iter()
             .position(|a| a == "--permission-mode")
@@ -6751,6 +7866,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -6769,6 +7889,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -6842,6 +7967,9 @@ mod tests {
                     worker_name: "copy-auditor".into(),
                     message: "请补充测试，完成后发 [RESULT] 给 @coordinator".into(),
                     challenge: Some(false),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6860,6 +7988,9 @@ mod tests {
                     worker_name: "copy-auditor".into(),
                     message: "请修复第 42 行空指针，完成后发 [RESULT] 给 @coordinator".into(),
                     challenge: Some(true),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6916,6 +8047,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -6938,6 +8074,84 @@ mod tests {
             "wait must not return before worker posts or needs attention; payload={waited}"
         );
 
+        broker.shutdown().await;
+    }
+
+    #[test]
+    fn workflow_hint_describes_delegate_mode_only_when_enabled() {
+        let mut settings = CollabRuntimeSettings {
+            default_provider: "codex".into(),
+            ..Default::default()
+        };
+        assert!(!build_workflow_hint(&settings).contains("DELEGATE MODE"));
+        settings.delegate_execution = true;
+        let hint = build_workflow_hint(&settings);
+        assert!(hint.contains("DELEGATE MODE"));
+        assert!(hint.contains("provider \"codex\""));
+        settings.session_permission_mode = Some("plan".into());
+        let plan = build_workflow_hint(&settings);
+        assert!(plan.contains("Keep every assignment read-only"));
+        assert!(!plan.contains("Merge accepted worktrees"));
+    }
+
+    #[test]
+    fn worker_reply_survives_history_trimming_and_stays_with_its_turn() {
+        let mut w = sample_worker(false, "read_only", None);
+        for _ in 0..MAX_WORKER_ENTRIES {
+            append_or_push_text_entry(&mut w, "thought", "checking");
+            append_or_push_text_entry(&mut w, "message", "previous");
+        }
+        w.turn_start_seq = w.entries.last().unwrap().seq;
+        assert_eq!(current_worker_reply(&w), None);
+        append_or_push_text_entry(&mut w, "message", "new");
+        append_or_push_text_entry(&mut w, "message", " answer");
+        assert_eq!(w.entries.len(), MAX_WORKER_ENTRIES);
+        assert_eq!(current_worker_reply(&w), Some("new answer"));
+    }
+
+    #[tokio::test]
+    async fn completed_empty_worker_turn_notifies_the_waiter() {
+        let tmp = TempDir::new("claudinal-broker-empty-reply");
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let settings = mock_acp_settings("empty", "empty_reply");
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: tmp.0.display().to_string(),
+                title: "Empty reply".into(),
+                goal: "Verify delivery".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: None,
+                max_challenge_rounds: None,
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+        broker
+            .add_worker(
+                serde_json::from_value(json!({
+                    "swarmId": swarm.id, "name": "reader", "role": "review", "provider": "empty",
+                    "brief": "review", "writeAllowed": false
+                }))
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let result = broker
+            .wait_for_board(&swarm.id, Some(0), true, 10)
+            .await
+            .unwrap();
+        assert_eq!(result["timedOut"], false);
+        assert_eq!(result["allWorkersIdle"], true);
+        assert_eq!(result["workersSummary"][0]["status"], "idle");
+        let summary = result["workersSummary"][0]["lastSummary"].as_str().unwrap();
+        assert!(summary.contains("未返回结果正文"));
+        assert!(result["newMessages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["author"] == "reader" && m["text"] == summary));
         broker.shutdown().await;
     }
 
@@ -6965,13 +8179,15 @@ mod tests {
             assert_eq!(automatic_permission("accept_edits", true, kind), None);
         }
         let worker = sample_worker(false, "read_only", Some("bypassPermissions"));
-        let args = build_native_worker_args("native_codex", &worker, Some("previous"), false, None)
-            .unwrap();
+        let args =
+            build_native_worker_args("native_codex", &worker, Some("previous"), None, false, None)
+                .unwrap();
         let sandbox = args.iter().position(|s| s == "--sandbox").unwrap();
         assert_eq!(args[sandbox + 1], "read-only");
         assert!(sandbox < args.iter().position(|s| s == "resume").unwrap());
         let worker = sample_worker(true, "ask_user", Some("acceptEdits"));
-        let args = build_native_worker_args("native_claude", &worker, None, false, None).unwrap();
+        let args =
+            build_native_worker_args("native_claude", &worker, None, None, false, None).unwrap();
         assert_eq!(
             args[args.iter().position(|s| s == "--permission-mode").unwrap() + 1],
             "default"
@@ -7041,6 +8257,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -7067,6 +8288,9 @@ mod tests {
                     worker_name: "coder".into(),
                     message: "Fix edge case on line 42".into(),
                     challenge: Some(true),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None,
             )
@@ -7136,6 +8360,1270 @@ mod tests {
             waited_mention["lastSeq"].as_u64().unwrap() > mention_msg.seq,
             "wait_for_idle returned prematurely before @mention-woken turn finished: {waited_mention}"
         );
+
+        broker.shutdown().await;
+    }
+
+    fn make_board_msg(
+        seq: u64,
+        author: &str,
+        text: &str,
+        mentions: &[&str],
+        tags: &[&str],
+        reply_to_seq: Option<u64>,
+        spill_path: Option<&str>,
+    ) -> BoardMessage {
+        BoardMessage {
+            seq,
+            id: format!("msg-{seq}"),
+            swarm_id: "sw-test".into(),
+            author: author.into(),
+            author_provider: None,
+            mentions: mentions.iter().map(|s| s.to_string()).collect(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            text: text.into(),
+            reply_to_seq,
+            spill_path: spill_path.map(str::to_string),
+            created_at: "2026-12-09T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn startup_context_retains_early_decisions_filters_noise_respects_minimal_and_spills() {
+        let mut peer_a = sample_worker(true, "auto_allow", None);
+        peer_a.name = "architect".into();
+        peer_a.last_summary = Some("Chose SQLite + WAL mode".into());
+        peer_a.changed_files = vec![
+            crate::collab::store::FileChangeRecord {
+                path: "src/db.rs".into(),
+                change_type: "modified".into(),
+                allowed: Some(true),
+                diff_preview: None,
+            },
+            crate::collab::store::FileChangeRecord {
+                path: "src/schema.sql".into(),
+                change_type: "added".into(),
+                allowed: Some(true),
+                diff_preview: None,
+            },
+        ];
+
+        let mut target = sample_worker(true, "auto_allow", None);
+        target.protocol = "acp".into();
+        target.name = "backend".into();
+        target.context_mode = Some("handoff".into());
+        target.context_note = Some("Short confirmed fact: use WAL".into());
+        target.evidence_refs = vec!["src/db.rs:14".into(), "#2".into()];
+        target.context_seqs = vec![4, 15];
+
+        let long_result_text = format!("[RESULT] Deep trace: {}", "A".repeat(1500));
+        let mut board = vec![
+            make_board_msg(
+                1,
+                "coordinator",
+                "@architect inspect db",
+                &["architect"],
+                &[],
+                None,
+                None,
+            ),
+            make_board_msg(
+                2,
+                "architect",
+                "[DECISION] Foundational schema uses SQLite WAL",
+                &["all"],
+                &["DECISION"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                3,
+                "architect",
+                "[STATUS] scanning tables",
+                &[],
+                &["STATUS"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                4,
+                "architect",
+                "[RESULT] Short pinned conclusion",
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                None,
+            ),
+        ];
+        // Add 10+ later messages including routine [STATUS], coordinator dispatches, and peer [RESULT]s.
+        for seq in 5..=14 {
+            if seq % 3 == 0 {
+                board.push(make_board_msg(
+                    seq,
+                    "coordinator",
+                    &format!("@peer-{seq} unrelated task dispatch #{seq}"),
+                    &[&format!("peer-{seq}")],
+                    &[],
+                    None,
+                    None,
+                ));
+            } else if seq % 3 == 1 {
+                board.push(make_board_msg(
+                    seq,
+                    "coder-x",
+                    &format!("[STATUS] still compiling #{seq}"),
+                    &[],
+                    &["STATUS"],
+                    None,
+                    None,
+                ));
+            } else {
+                board.push(make_board_msg(
+                    seq,
+                    "architect",
+                    &format!("[RESULT] Peer result #{seq}"),
+                    &["coordinator"],
+                    &["RESULT"],
+                    None,
+                    None,
+                ));
+            }
+        }
+        board.push(make_board_msg(
+            15,
+            "researcher",
+            &long_result_text,
+            &["coordinator"],
+            &["RESULT"],
+            None,
+            Some("/tmp/sw-test.spills/board-15.md"),
+        ));
+        // Own dispatch at #16 (must be skipped).
+        board.push(make_board_msg(
+            16,
+            "coordinator",
+            "@backend implement endpoint",
+            &["backend"],
+            &[],
+            None,
+            None,
+        ));
+
+        let swarm = SwarmSession {
+            id: "sw-test".into(),
+            title: "Context Handoff".into(),
+            goal: "Verify digest".into(),
+            cwd: "/repo".into(),
+            claude_session_id: None,
+            mode: "swarm".into(),
+            status: "active".into(),
+            max_workers: 4,
+            max_challenge_rounds: 3,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            last_seq: 16,
+            workers: vec![peer_a.clone(), target.clone()],
+            board: board.clone(),
+            verifications: vec![],
+            pending_permissions: vec![],
+        };
+
+        let ctx = build_startup_context(&swarm, &target, Some(16), true, |_, _| None).unwrap();
+        // Section 1: short note + evidence refs.
+        assert!(ctx.contains("Confirmed handoff note:\nShort confirmed fact: use WAL"));
+        assert!(
+            ctx.contains("Traceable evidence references (read on demand):\n- src/db.rs:14\n- #2")
+        );
+        // Section 2: #4 short inline, #15 long spilled with traceable swarm_board_read + file path!
+        assert!(ctx.contains("#4 architect [RESULT]: [RESULT] Short pinned conclusion"));
+        assert!(ctx.contains(
+            "[Full text: call swarm_board_read(seqs=[15]) or read /tmp/sw-test.spills/board-15.md]"
+        ));
+        assert!(!ctx.contains(&"A".repeat(1200)));
+        // Section 3: retains early #2 [DECISION] even after 12+ later messages!
+        assert!(ctx
+            .contains("- #2 architect [DECISION]: [DECISION] Foundational schema uses SQLite WAL"));
+        assert!(ctx.contains("(2 changed files)"));
+        assert!(ctx.contains("For full detail on any #seq, call swarm_board_read(seqs=[...]) or open its spill file."));
+        // Excludes unrelated coordinator dispatches, routine [STATUS] chatter, and own dispatch #16.
+        assert!(!ctx.contains("unrelated task dispatch"));
+        assert!(!ctx.contains("still compiling"));
+        assert!(!ctx.contains("scanning tables"));
+        assert!(!ctx.contains("implement endpoint"));
+
+        // Minimal mode: keeps explicit note/refs/contextSeqs, omits Section 3 digest!
+        let mut minimal_target = target.clone();
+        minimal_target.context_mode = Some("minimal".into());
+        let min_ctx =
+            build_startup_context(&swarm, &minimal_target, Some(16), true, |_, _| None).unwrap();
+        assert!(min_ctx.contains("Short confirmed fact: use WAL"));
+        assert!(min_ctx.contains("- src/db.rs:14"));
+        assert!(min_ctx.contains("#4 architect [RESULT]"));
+        assert!(!min_ctx.contains("Confirmed swarm decisions & results digest:"));
+        assert!(!min_ctx.contains("Foundational schema uses SQLite WAL"));
+
+        // Long context_note (>800 chars) spills cleanly to `handoff-<worker>.md`.
+        let mut long_note_target = target.clone();
+        long_note_target.context_note = Some("N".repeat(1000));
+        let mut spilled_files: Vec<(String, usize)> = Vec::new();
+        let spilled_ctx = build_startup_context(
+            &swarm,
+            &long_note_target,
+            Some(16),
+            true,
+            |name, content| {
+                spilled_files.push((name.to_string(), content.len()));
+                Some(format!("/tmp/sw-test.spills/{name}"))
+            },
+        )
+        .unwrap();
+        assert_eq!(spilled_files, vec![("handoff-backend.md".into(), 1000)]);
+        let inline_note =
+            build_startup_context(&swarm, &long_note_target, Some(16), true, |_, _| None).unwrap();
+        assert!(inline_note.contains(&"N".repeat(1000)));
+        let mut native_target = long_note_target.clone();
+        native_target.protocol = "native_codex".into();
+        native_target.full_access = false;
+        native_target.context_seqs.push(999);
+        let native_context =
+            build_startup_context(&swarm, &native_target, Some(16), true, |_, _| None).unwrap();
+        assert!(!native_context.contains("swarm_board_read"));
+        assert!(native_context.contains("#999: referenced board message not found"));
+        assert!(
+            native_context.contains(&swarm.board.iter().find(|msg| msg.seq == 15).unwrap().text)
+        );
+        assert!(spilled_ctx
+            .contains("[Full handoff note spilled: read /tmp/sw-test.spills/handoff-backend.md]"));
+
+        // Decision cap (>6 decisions): keeps earliest 2 + latest 4!
+        let mut many_decisions_swarm = swarm.clone();
+        many_decisions_swarm.board = (1..=8)
+            .map(|seq| {
+                make_board_msg(
+                    seq,
+                    "architect",
+                    &format!("[DECISION] Rule #{seq}"),
+                    &["all"],
+                    &["DECISION"],
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let mut plain_target = sample_worker(false, "read_only", None);
+        plain_target.name = "reviewer".into();
+        plain_target.context_mode = Some("handoff".into());
+        let dec_ctx =
+            build_startup_context(&many_decisions_swarm, &plain_target, None, true, |_, _| {
+                None
+            })
+            .unwrap();
+        for kept in [1, 2, 5, 6, 7, 8] {
+            assert!(
+                dec_ctx.contains(&format!("- #{kept} architect [DECISION]:")),
+                "expected decision #{kept} kept in digest:\n{dec_ctx}"
+            );
+        }
+        for dropped in [3, 4] {
+            assert!(
+                !dec_ctx.contains(&format!("- #{dropped} architect [DECISION]:")),
+                "expected middle decision #{dropped} dropped when >6:\n{dec_ctx}"
+            );
+        }
+
+        // Fork fallback enrichment when `context_mode == "fork"` and `native_fork_used == false`.
+        let mut fork_target = sample_worker(true, "auto_allow", None);
+        fork_target.name = "forked".into();
+        fork_target.context_mode = Some("fork".into());
+        fork_target.protocol = "acp".into();
+        fork_target.forked_from = Some("architect".into());
+        let fallback_ctx = build_fork_fallback_handoff(&swarm, &fork_target).unwrap();
+        assert!(fallback_ctx.contains("Fork fallback handoff from @architect:"));
+        assert!(fallback_ctx.contains("Chose SQLite + WAL mode"));
+        assert!(fallback_ctx.contains("src/db.rs, src/schema.sql"));
+        assert!(fallback_ctx.contains("swarm_board_read(seqs=[14])"));
+
+        // When native fork succeeded, no duplicate fork fallback block is appended.
+        let native_fork_ctx =
+            build_startup_context(&swarm, &fork_target, Some(16), true, |_, _| None).unwrap();
+        assert!(!native_fork_ctx.contains("Fork fallback handoff from @architect:"));
+    }
+
+    #[test]
+    fn relevance_filtered_wakeup_inlines_direct_and_decisions_indexes_peer_results_and_skips_noise()
+    {
+        let long_decision = format!("[DECISION] Full ADR: {}", "D".repeat(1400));
+        let long_peer_result = format!("[RESULT] Verbose peer dump: {}", "P".repeat(400));
+        let board = vec![
+            // Prior message authored by `coder` (#1) so #4 can reply to it.
+            make_board_msg(
+                1,
+                "coder",
+                "[RESULT] Drafted API",
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                None,
+            ),
+            // Unread starts after seq 1:
+            make_board_msg(
+                2,
+                "coordinator",
+                "@other-worker do unrelated task",
+                &["other-worker"],
+                &[],
+                None,
+                None,
+            ),
+            make_board_msg(
+                3,
+                "other-worker",
+                "[STATUS] reading files",
+                &[],
+                &["STATUS"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                4,
+                "reviewer",
+                "Looks good on line 12",
+                &[],
+                &[],
+                Some(1),
+                None,
+            ),
+            make_board_msg(
+                5,
+                "architect",
+                &long_decision,
+                &[],
+                &["DECISION"],
+                None,
+                Some("/tmp/sw.spills/board-5.md"),
+            ),
+            make_board_msg(
+                6,
+                "peer-1",
+                "[RESULT] Peer 1 ok",
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                7,
+                "peer-2",
+                "[RESULT] Peer 2 ok",
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                8,
+                "peer-3",
+                "[RESULT] Peer 3 ok",
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                9,
+                "peer-4",
+                "[DONE] Peer 4 ok",
+                &["coordinator"],
+                &["DONE"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                10,
+                "peer-5",
+                &long_peer_result,
+                &["coordinator"],
+                &["RESULT"],
+                None,
+                Some("/tmp/sw.spills/board-10.md"),
+            ),
+            make_board_msg(
+                11,
+                "coder",
+                "@all [STATUS] my own message",
+                &["all"],
+                &["STATUS"],
+                None,
+                None,
+            ),
+            make_board_msg(
+                12,
+                "coordinator",
+                "@all please freeze schema",
+                &["all"],
+                &[],
+                None,
+                None,
+            ),
+            make_board_msg(
+                13,
+                "reviewer",
+                "@coder [QUESTION] Check null case",
+                &["coder"],
+                &["QUESTION"],
+                None,
+                None,
+            ),
+        ];
+
+        let mut worker = sample_worker(false, "read_only", None);
+        worker.name = "coder".into();
+        worker.protocol = "acp".into();
+        let prompt = format_unread_board_prompt(&board, &worker, 1, 13);
+
+        // Direct / relevant messages inlined: reply-to-coder (#4), [DECISION] (#5 spilled), @all (#12), @coder (#13).
+        assert!(prompt.contains("#4 reviewer: Looks good on line 12"));
+        assert!(prompt.contains("#5 architect [DECISION]:"));
+        assert!(prompt.contains(
+            "[Full text: call swarm_board_read(seqs=[5]) or read /tmp/sw.spills/board-5.md]"
+        ));
+        assert!(!prompt.contains(&"D".repeat(1200)));
+        assert!(prompt.contains("#12 coordinator: @all please freeze schema"));
+        assert!(prompt.contains("#13 reviewer [QUESTION]: @coder [QUESTION] Check null case"));
+
+        // Unrelated peer [RESULT]/[DONE] rendered ONLY as compact 1-line index capped at 4 most recent (#7..#10, dropping #6).
+        assert!(prompt.contains("Other unread peer results"));
+        assert!(!prompt.contains("#6 peer-1"));
+        assert!(prompt.contains("- #7 peer-2 [RESULT]:"));
+        assert!(prompt.contains("- #8 peer-3 [RESULT]:"));
+        assert!(prompt.contains("- #9 peer-4 [DONE]:"));
+        assert!(prompt.contains("- #10 peer-5 [RESULT]:"));
+        assert!(prompt.contains("swarm_board_read(seqs=[10]) or read /tmp/sw.spills/board-10.md"));
+        assert!(!prompt.contains(&"P".repeat(250)));
+
+        // Completely skips unrelated coordinator dispatches (#2), [STATUS] noise (#3), and own messages (#11).
+        assert!(!prompt.contains("do unrelated task"));
+        assert!(!prompt.contains("reading files"));
+        assert!(!prompt.contains("my own message"));
+
+        worker.context_mode = Some("minimal".into());
+        let isolated = format_unread_board_prompt(&board, &worker, 1, 13);
+        for seq in ["#4 ", "#12 ", "#13 "] {
+            assert!(isolated.contains(seq));
+        }
+        assert!(!isolated.contains("[DECISION]"));
+        assert!(!isolated.contains("peer-"));
+    }
+
+    #[test]
+    fn native_claude_and_codex_fork_args_and_workflow_contract_rules() {
+        let mut w_claude = sample_worker(true, "auto_allow", None);
+        w_claude.provider = "claude".into();
+        w_claude.protocol = "native_claude".into();
+        let claude_fork = build_native_worker_args(
+            "native_claude",
+            &w_claude,
+            None,
+            Some("claude-src-99"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_fork,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--permission-mode",
+                "bypassPermissions",
+                "--resume",
+                "claude-src-99",
+                "--fork-session",
+            ]
+        );
+        assert!(!claude_fork.contains(&"--session-id".to_string()));
+
+        let mut w_codex = sample_worker(true, "auto_allow", None);
+        w_codex.model = Some("o3".into());
+        let codex_fork_full = build_native_worker_args(
+            "native_codex",
+            &w_codex,
+            None,
+            Some("codex-thread-7"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_fork_full,
+            vec![
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "fork",
+                "--json",
+                "--skip-git-repo-check",
+                "--model",
+                "o3",
+                "codex-thread-7",
+                "-",
+            ]
+        );
+        assert!(!codex_fork_full.contains(&"resume".to_string()));
+        assert!(!codex_fork_full.contains(&"--cd".to_string()));
+
+        let codex_fork_sandboxed = build_native_worker_args(
+            "native_codex",
+            &w_codex,
+            None,
+            Some("codex-thread-7"),
+            false,
+            None,
+        )
+        .unwrap();
+        let sandbox_pos = codex_fork_sandboxed
+            .iter()
+            .position(|a| a == "--sandbox")
+            .unwrap();
+        let fork_pos = codex_fork_sandboxed
+            .iter()
+            .position(|a| a == "fork")
+            .unwrap();
+        assert!(sandbox_pos < fork_pos);
+        assert_eq!(codex_fork_sandboxed[sandbox_pos + 1], "workspace-write");
+        assert!(codex_fork_sandboxed.contains(&"codex-thread-7".to_string()));
+        assert_eq!(codex_fork_sandboxed.last().map(String::as_str), Some("-"));
+
+        // Verify workflow hint includes all 3 context-handoff golden rules.
+        let hint = build_workflow_hint(&CollabRuntimeSettings::default());
+        assert!(hint.contains("swarm_send"));
+        assert!(hint.contains("contextNote"));
+        assert!(hint.contains("evidenceRefs"));
+        assert!(hint.contains("contextSeqs"));
+        assert!(hint.contains("contextMode=\"fork\""));
+        assert!(hint.contains("contextMode=\"minimal\""));
+
+        // Verify worker system contract instructs structured lean [RESULT].
+        let contract = build_worker_system_contract("sw-1", "Handoff", "Goal", &w_codex, true);
+        assert!(contract.contains("file:line"));
+        assert!(contract.contains("verification status"));
+        assert!(contract.contains("seqs=[...]"));
+    }
+
+    #[tokio::test]
+    async fn broker_board_spill_targeted_seqs_read_and_delete_cleanup() {
+        let tmp = TempDir::new("claudinal-broker-spill-seqs");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let store_dir = tmp.0.join("store");
+        let broker = CollabBroker::new_in(store_dir.clone());
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Spill Test".into(),
+                goal: "Test Inline & Spill".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: None,
+                max_challenge_rounds: None,
+                settings: None,
+            })
+            .await
+            .unwrap();
+
+        let short_msg = broker
+            .post_board(
+                CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("architect".into()),
+                    text: "[DECISION] Short decision".into(),
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_msg.spill_path, None);
+
+        let long_text = format!("[RESULT] Large trace: {}", "Z".repeat(1600));
+        let long_msg = broker
+            .post_board(
+                CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("auditor".into()),
+                    text: long_text.clone(),
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let spill_path = long_msg
+            .spill_path
+            .as_deref()
+            .expect("long board message must spill to disk");
+        assert!(Path::new(spill_path).is_file());
+        assert_eq!(std::fs::read_to_string(spill_path).unwrap(), long_text);
+
+        let scope = TokenScope {
+            role: "coordinator".into(),
+            swarm_id: None,
+            worker_name: None,
+            cwd: Some(work_dir.display().to_string()),
+            runtime_session_id: None,
+            settings: CollabRuntimeSettings::default(),
+        };
+        let read_res = broker
+            .execute_broker_action(
+                &scope,
+                "swarm_board_read",
+                json!({
+                    "swarmId": swarm.id,
+                    "sinceSeq": 999,
+                    "seqs": [long_msg.seq, short_msg.seq, long_msg.seq, 777]
+                }),
+            )
+            .await
+            .unwrap();
+        let msgs = read_res["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["seq"], json!(short_msg.seq));
+        assert_eq!(msgs[1]["seq"], json!(long_msg.seq));
+        assert_eq!(msgs[1]["text"], json!(long_text));
+        assert_eq!(msgs[1]["spillPath"], json!(spill_path));
+        let empty = broker
+            .execute_broker_action(
+                &scope,
+                "swarm_board_read",
+                json!({"swarmId": swarm.id, "seqs": []}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty["messages"], json!([]));
+        assert!(broker
+            .execute_broker_action(
+                &scope,
+                "swarm_board_read",
+                json!({"swarmId": swarm.id, "seqs": ["bad"]})
+            )
+            .await
+            .is_err());
+        let waited = broker
+            .wait_for_board(&swarm.id, Some(short_msg.seq), false, 1)
+            .await
+            .unwrap();
+        let excerpt = waited["newMessages"][0]["text"].as_str().unwrap();
+        assert!(excerpt.contains(&format!("swarm_board_read(seqs=[{}])", long_msg.seq)));
+        assert!(!excerpt.contains(&"Z".repeat(1000)));
+
+        // Deleting swarm cleans up the `.spills` directory as well!
+        let spills_dir =
+            crate::collab::store::swarm_spills_dir_in(&store_dir.join("swarms"), &swarm.id)
+                .unwrap();
+        assert!(spills_dir.is_dir());
+        assert!(broker
+            .delete_swarm(&swarm.id, false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!spills_dir.exists());
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_fork_rejection_retries_once_and_followups_resume_the_child() {
+        let tmp = TempDir::new("claudinal-native-fork");
+        let script = tmp.0.join("worker.cjs");
+        std::fs::write(&script, r#"#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const prompt = fs.readFileSync(0, 'utf8');
+fs.appendFileSync('calls.jsonl', JSON.stringify({args, prompt}) + '\n');
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+if (args.includes('--fork-session')) {
+    if (prompt.includes('STARTED_THEN_FAILED')) {
+        emit({type:'assistant', message:{content:[{type:'text', text:'already started'}]}});
+    }
+    emit({type:'result', is_error:true, num_turns:0, startup_failure_reason:'resume_target_not_found', session_id:'00000000-0000-4000-8000-000000000099'});
+    process.exitCode = 1;
+} else {
+    const flag = args.includes('--resume') ? '--resume' : '--session-id';
+    emit({type:'result', is_error:false, session_id:args[args.indexOf(flag)+1], result:'X'.repeat(3200)+'REPORT_TAIL'});
+}
+"#).unwrap();
+        #[cfg(windows)]
+        let exe = {
+            let shim = tmp.0.join("claude.cmd");
+            std::fs::write(&shim, "@node \"%~dp0worker.cjs\" %*\r\n").unwrap();
+            shim
+        };
+        #[cfg(unix)]
+        let exe = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        let settings = CollabRuntimeSettings {
+            enabled: true,
+            enabled_providers: vec!["claude".into()],
+            provider_paths: HashMap::from([("claude".into(), exe.display().to_string())]),
+            ..Default::default()
+        };
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let parent = Uuid::new_v4().to_string();
+        let swarm = broker
+            .create_swarm(
+                serde_json::from_value(json!({
+                    "cwd": tmp.0, "title":"Fork recovery", "goal":"test",
+                    "claudeSessionId":parent, "settings":settings
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let add = |name: &str, brief: &str| {
+            serde_json::from_value(json!({
+            "swarmId":swarm.id, "name":name, "role":"reader", "brief":brief, "provider":"claude",
+            "workspaceMode":"inherit", "writeAllowed": false, "contextMode":"fork", "contextNote":"Evidence A"
+        })).unwrap()
+        };
+        broker
+            .add_worker(add("reader", "Check evidence"), None)
+            .await
+            .unwrap();
+        let done = wait_worker_status(&broker, &swarm.id, "reader", &["idle"]).await;
+        let worker = &done.workers[0];
+        let child = worker.external_session_id.as_ref().unwrap();
+        assert_ne!(child, &parent);
+        assert_ne!(child, "00000000-0000-4000-8000-000000000099");
+        assert_eq!(worker.forked, Some(false));
+        assert!(!worker
+            .last_summary
+            .as_ref()
+            .unwrap()
+            .contains("REPORT_TAIL"));
+        let result = done.board.iter().find(|m| m.author == "reader").unwrap();
+        assert!(result.text.ends_with("REPORT_TAIL"));
+        assert_eq!(
+            std::fs::read_to_string(result.spill_path.as_ref().unwrap()).unwrap(),
+            result.text
+        );
+
+        broker
+            .send_to_worker(
+                serde_json::from_value(
+                    json!({"swarmId":swarm.id,"workerName":"reader","message":"Continue"}),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "reader", &["idle"]).await;
+        broker
+            .add_worker(add("late", "STARTED_THEN_FAILED"), None)
+            .await
+            .unwrap();
+        let failed = wait_worker_status(&broker, &swarm.id, "late", &["failed"]).await;
+        assert!(failed
+            .workers
+            .iter()
+            .find(|w| w.name == "late")
+            .unwrap()
+            .external_session_id
+            .is_none());
+        let calls: Vec<Value> = std::fs::read_to_string(tmp.0.join("calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0]["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(parent)));
+        assert!(!calls[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Fork fallback handoff:"));
+        assert!(calls[1]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Fork fallback handoff:"));
+        assert!(calls[1]["prompt"].as_str().unwrap().contains("Evidence A"));
+        assert!(calls[2]["args"].as_array().unwrap().contains(&json!(child)));
+        assert_eq!(
+            calls[2]["prompt"].as_str().unwrap().trim(),
+            "Task / Message:\nContinue"
+        );
+        assert!(native_fork_startup_error("native_codex", &parent, &format!("Error: thread/fork: thread/fork failed: no rollout found for thread id {parent} (code -32600)")));
+        assert!(!native_fork_startup_error(
+            "native_codex",
+            &parent,
+            "Error: network timeout"
+        ));
+        assert!(native_fork_startup_error("native_codex", &parent, &format!(
+            "WARNING: proceeding without PATH aliases\nError: thread/fork: thread/fork failed: invalid paginated history lineage for {parent}: missing source rollout (code -32600)")));
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn broker_acp_native_fork_fallbacks_and_send_handoff_end_to_end() {
+        let tmp = TempDir::new("claudinal-broker-fork-handoff");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let prompt_log_a = tmp.0.join("prompts-a.jsonl");
+        let prompt_log_b = tmp.0.join("prompts-b.jsonl");
+        let prompt_log_err = tmp.0.join("prompts-err.jsonl");
+
+        let mk_provider = |id: &str, mode: &str, log_path: &Path| CustomAcpProviderConfig {
+            id: id.into(),
+            label: format!("Mock ({id})"),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env: HashMap::from([
+                ("CLAUDINAL_MOCK_ACP_MODE".into(), mode.into()),
+                (
+                    "CLAUDINAL_MOCK_ACP_PROMPT_LOG".into(),
+                    log_path.display().to_string(),
+                ),
+            ]),
+            responsibility_scope: "test".into(),
+            enabled: true,
+        };
+
+        let mut settings = CollabRuntimeSettings::default();
+        settings.enabled = true;
+        settings.default_provider = "mock-acp-a".into();
+        settings.enabled_providers = vec![
+            "mock-acp-a".into(),
+            "mock-acp-b".into(),
+            "mock-acp-fork-err".into(),
+        ];
+        settings.custom_acp_providers = vec![
+            mk_provider("mock-acp-a", "normal", &prompt_log_a),
+            mk_provider("mock-acp-b", "resume_error", &prompt_log_b),
+            mk_provider("mock-acp-fork-err", "fork_error", &prompt_log_err),
+        ];
+
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Fork & Handoff E2E".into(),
+                goal: "Verify ACP fork, fallback, and send handoff".into(),
+                claude_session_id: Some("host-claude-1".into()),
+                mode: Some("swarm".into()),
+                max_workers: Some(6),
+                max_challenge_rounds: Some(3),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // Validation: unknown contextMode and missing forkFromWorker fail cleanly.
+        assert!(broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "bad-mode".into(),
+                    role: "Test".into(),
+                    provider: "mock-acp-a".into(),
+                    brief: "Invalid mode".into(),
+                    workspace_mode: None,
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("bogus".into()),
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .is_err());
+
+        assert!(broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "bad-fork".into(),
+                    role: "Test".into(),
+                    provider: "mock-acp-a".into(),
+                    brief: "Missing source".into(),
+                    workspace_mode: None,
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("fork".into()),
+                    fork_from_worker: Some("nonexistent".into()),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .is_err());
+
+        // 1) Spawn source worker on `mock-acp-a` and wait until idle (`external_session_id = "mock-sess-1"`).
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "source".into(),
+                    role: "Lead".into(),
+                    provider: "mock-acp-a".into(),
+                    brief: "Analyze architecture".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("handoff".into()),
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_source = wait_worker_status(&broker, &swarm.id, "source", &["idle"]).await;
+        assert_eq!(
+            after_source.workers[0].external_session_id.as_deref(),
+            Some("mock-sess-1")
+        );
+
+        // 2) Same-provider ACP fork succeeds via `session/fork` (`mock-fork-mock-sess-1`), NO fallback block!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "forked-same".into(),
+                    role: "Follow-on".into(),
+                    provider: "mock-acp-a".into(),
+                    brief: "Continue with forked session".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("fork".into()),
+                    fork_from_worker: Some("source".into()),
+                    context_note: Some("Schema confirmed".into()),
+                    evidence_refs: Some(vec!["src/schema.rs:10".into()]),
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_same = wait_worker_status(&broker, &swarm.id, "forked-same", &["idle"]).await;
+        let forked_same = after_same
+            .workers
+            .iter()
+            .find(|w| w.name == "forked-same")
+            .unwrap();
+        assert_eq!(
+            forked_same.external_session_id.as_deref(),
+            Some("mock-fork-mock-sess-1")
+        );
+        let summary = summarize_workers(&after_same.workers);
+        let forked_summary = summary
+            .iter()
+            .find(|w| w["name"] == json!("forked-same"))
+            .unwrap();
+        assert_eq!(forked_summary["contextMode"], json!("fork"));
+        assert_eq!(forked_summary["forkedFrom"], json!("source"));
+        assert_eq!(forked_summary["forked"], true);
+
+        let log_a = std::fs::read_to_string(&prompt_log_a).unwrap();
+        let forked_prompt_line = log_a
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v["sessionId"] == json!("mock-fork-mock-sess-1"))
+            .expect("expected prompt sent to forked ACP session");
+        let forked_prompt = forked_prompt_line["prompt"].as_str().unwrap();
+        assert!(forked_prompt.contains("Schema confirmed"));
+        assert!(forked_prompt.contains("- src/schema.rs:10"));
+        assert!(!forked_prompt.contains("Fork fallback handoff from @source:"));
+
+        // 3) Cross-provider fork (`mock-acp-a` -> `mock-acp-b`) falls back cleanly to `session/new` + fallback handoff!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "forked-cross".into(),
+                    role: "Cross-provider".into(),
+                    provider: "mock-acp-b".into(),
+                    brief: "Take over on provider B".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("fork".into()),
+                    fork_from_worker: Some("source".into()),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_cross = wait_worker_status(&broker, &swarm.id, "forked-cross", &["idle"]).await;
+        let forked_cross = after_cross
+            .workers
+            .iter()
+            .find(|w| w.name == "forked-cross")
+            .unwrap();
+        assert_eq!(
+            forked_cross.external_session_id.as_deref(),
+            Some("mock-sess-1")
+        );
+        let log_b = std::fs::read_to_string(&prompt_log_b).unwrap();
+        assert_eq!(forked_cross.forked, Some(false));
+        assert!(log_b.contains("Fork fallback handoff from @source:"));
+        assert!(log_b.contains("hello world"));
+
+        // Simulate a cold ACP connection whose stored session has expired.
+        let cross_handle = broker
+            .inner
+            .live_workers
+            .get(&(swarm.id.clone(), "forked-cross".into()))
+            .unwrap()
+            .clone();
+        let old = cross_handle.take_acp().unwrap();
+        old.abort_pumps();
+        old.client.terminate_now();
+        broker.send_to_worker(serde_json::from_value(json!({"swarmId":swarm.id,"workerName":"forked-cross","message":"Continue cold task", "contextNote":"Fresh cue"})).unwrap(), None).await.unwrap();
+        wait_worker_status(&broker, &swarm.id, "forked-cross", &["idle"]).await;
+        let cold_log = std::fs::read_to_string(&prompt_log_b).unwrap();
+        let cold: Value = serde_json::from_str(cold_log.lines().last().unwrap()).unwrap();
+        let cold_prompt = cold["prompt"].as_str().unwrap();
+        assert!(cold_prompt.contains("Your previous result:\nhello world"));
+        assert!(cold_prompt.contains("Confirmed swarm decisions & results digest:"));
+        assert!(cold_prompt.contains("Continue cold task"));
+        assert_eq!(cold_prompt.matches("Fresh cue").count(), 1);
+
+        // 4) ACP `session/fork` RPC error falls back gracefully to `session/new` + fallback handoff!
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "err-source".into(),
+                    role: "Source".into(),
+                    provider: "mock-acp-fork-err".into(),
+                    brief: "Initial run".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "err-source", &["idle"]).await;
+
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "err-forked".into(),
+                    role: "ForkFallback".into(),
+                    provider: "mock-acp-fork-err".into(),
+                    brief: "Try fork then fallback".into(),
+                    workspace_mode: Some("inherit".into()),
+                    write_allowed: Some(false),
+                    allowed_paths: None,
+                    permission_policy: Some("read_only".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                    context_mode: Some("fork".into()),
+                    fork_from_worker: Some("err-source".into()),
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let after_err_fork = wait_worker_status(&broker, &swarm.id, "err-forked", &["idle"]).await;
+        let err_forked = after_err_fork
+            .workers
+            .iter()
+            .find(|w| w.name == "err-forked")
+            .unwrap();
+        assert_eq!(
+            err_forked.external_session_id.as_deref(),
+            Some("mock-sess-1")
+        );
+        let log_err = std::fs::read_to_string(&prompt_log_err).unwrap();
+        assert!(log_err.contains("Fork fallback handoff from @err-source:"));
+
+        // 5) `send_to_worker` with `contextNote` (short & spilled) + `evidenceRefs` + `contextSeqs`!
+        let long_decision = format!("[DECISION] Critical contract: {}", "Q".repeat(1500));
+        let dec_msg = broker
+            .post_board(
+                CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("coordinator".into()),
+                    text: long_decision,
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(dec_msg.spill_path.is_some());
+
+        broker
+            .send_to_worker(
+                CollabSendWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    worker_name: "source".into(),
+                    message: "Verify the contract change".into(),
+                    challenge: Some(false),
+                    context_note: Some("API returns 204 on empty delete".into()),
+                    evidence_refs: Some(vec!["src/api.rs:88".into()]),
+                    context_seqs: Some(vec![dec_msg.seq]),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let sent = wait_worker_status(&broker, &swarm.id, "source", &["idle"]).await;
+        let source = sent.workers.iter().find(|w| w.name == "source").unwrap();
+        assert_eq!(source.context_seqs, vec![dec_msg.seq]);
+        assert_eq!(
+            source.context_note.as_deref(),
+            Some("API returns 204 on empty delete")
+        );
+
+        let log_a_after_send = std::fs::read_to_string(&prompt_log_a).unwrap();
+        let last_prompt = log_a_after_send
+            .lines()
+            .last()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .unwrap();
+        assert!(last_prompt.contains("Confirmed handoff note:\nAPI returns 204 on empty delete"));
+        assert!(last_prompt
+            .contains("Traceable evidence references (read on demand):\n- src/api.rs:88"));
+        assert!(last_prompt.contains("Referenced conclusions:"));
+        assert!(last_prompt.contains(&format!(
+            "[Full text: call swarm_board_read(seqs=[{}]) or read {}",
+            dec_msg.seq,
+            dec_msg.spill_path.as_deref().unwrap()
+        )));
+        assert!(last_prompt.contains("Verify the contract change"));
+
+        // Long follow-up `context_note` (>800 chars) spills cleanly to `handoff-source-seq-<n>.md`.
+        broker
+            .send_to_worker(
+                CollabSendWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    worker_name: "source".into(),
+                    message: "Follow-up with spilled note".into(),
+                    challenge: Some(false),
+                    context_note: Some("M".repeat(950)),
+                    evidence_refs: None,
+                    context_seqs: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        wait_worker_status(&broker, &swarm.id, "source", &["idle"]).await;
+
+        let log_a_after_spilled = std::fs::read_to_string(&prompt_log_a).unwrap();
+        let spilled_prompt = log_a_after_spilled
+            .lines()
+            .last()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .unwrap();
+        assert!(spilled_prompt.contains("[Full handoff note spilled: read "));
+        assert!(spilled_prompt.contains("handoff-source-seq-"));
+        assert!(spilled_prompt.contains("Follow-up with spilled note"));
+
+        let source_result = after_same
+            .board
+            .iter()
+            .find(|m| m.author == "source")
+            .unwrap()
+            .seq;
+        broker.post_board(serde_json::from_value(json!({"swarmId":swarm.id,"author":"user","replyToSeq":source_result,"text":"Follow up on that result"})).unwrap(), None).await.unwrap();
+        wait_worker_status(&broker, &swarm.id, "source", &["idle"]).await;
+        let replies = std::fs::read_to_string(&prompt_log_a).unwrap();
+        assert!(replies
+            .lines()
+            .last()
+            .unwrap()
+            .contains("Follow up on that result"));
+
+        broker.send_to_worker(serde_json::from_value(json!({"swarmId":swarm.id,"workerName":"source","message":"Return long report"})).unwrap(), None).await.unwrap();
+        let completed = wait_worker_status(&broker, &swarm.id, "source", &["idle"]).await;
+        let latest = completed
+            .board
+            .iter()
+            .rev()
+            .find(|m| m.author == "source")
+            .unwrap();
+        assert!(latest.text.ends_with("REPORT_TAIL"));
+        assert!(latest.text.contains(&"证".repeat(70000)));
 
         broker.shutdown().await;
     }

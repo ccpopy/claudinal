@@ -1,4 +1,6 @@
 import { CliDiagnostics } from "@/components/CliDiagnostics"
+import { open as openDialog } from "@tauri-apps/plugin-dialog"
+import { scratchDefaultDir } from "@/lib/ipc"
 import { invalidateSlashCommandsCache } from "@/lib/slashCommands"
 import { useEffect, useRef, useState } from "react"
 import {
@@ -7,6 +9,7 @@ import {
   Cog,
   Download,
   ExternalLink,
+  FolderOpen,
   RefreshCw,
   Save,
   Terminal
@@ -634,6 +637,11 @@ export function General() {
                 onCheckedChange={(v) => update({ streamReveal: v })} />
             </div>
             <Separator />
+            <ScratchDirSetting
+              value={cfg.scratchDir ?? ""}
+              onChange={(scratchDir) => update({ scratchDir })}
+            />
+            <Separator />
             <CliDiagnostics />
             <div className="flex items-center justify-between gap-4">
               <div>
@@ -935,5 +943,59 @@ export function General() {
         {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
       </SettingsSectionFooter>
     </SettingsSection>
+  )
+}
+
+function ScratchDirSetting({
+  value,
+  onChange
+}: {
+  value: string
+  onChange: (next: string) => void
+}) {
+  const [defaultDir, setDefaultDir] = useState<string | null>(null)
+  useEffect(() => {
+    scratchDefaultDir().then(setDefaultDir).catch(() => setDefaultDir(""))
+  }, [])
+  const custom = value.trim()
+  const current = custom || defaultDir
+
+  const pick = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: current || undefined
+      })
+      if (typeof selected === "string") onChange(selected.replace(/\\/g, "/"))
+    } catch (err) {
+      toast.error(String(err))
+    }
+  }
+
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="min-w-0">
+        <Label className="text-sm">临时对话目录</Label>
+        <div className="text-xs text-muted-foreground mt-0.5">
+          保存后用于新建的临时对话。
+        </div>
+        <div className="mt-1 truncate font-mono text-xs text-muted-foreground" title={current || undefined}>
+          {current || (defaultDir === null ? "正在读取默认位置…" : "无法读取默认位置")}
+          {!custom && current ? "（默认）" : ""}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {custom && (
+          <Button type="button" variant="ghost" size="sm" onClick={() => onChange("")}>
+            恢复默认
+          </Button>
+        )}
+        <Button type="button" variant="outline" size="sm" onClick={() => void pick()}>
+          <FolderOpen />
+          更改
+        </Button>
+      </div>
+    </div>
   )
 }

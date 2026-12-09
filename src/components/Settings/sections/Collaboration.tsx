@@ -432,7 +432,9 @@ export function CollaborationView({
             <div className="min-w-0">
               <Label className="text-sm">默认助手</Label>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                没有指定时，Claude 优先请它帮忙。
+                {cfg.delegateExecution
+                  ? "由它负责规划和写代码。"
+                  : "没有指定时，Claude 优先请它帮忙。"}
               </p>
             </div>
             <Select
@@ -445,6 +447,26 @@ export function CollaborationView({
               options={defaultProviderOptions}
               triggerClassName="w-[220px]"
               aria-label="默认助手"
+            />
+          </div>
+
+          <Separator />
+
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div className="min-w-0">
+              <Label htmlFor="collab-delegate" className="text-sm">
+                Claude 只做调度
+              </Label>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                规划和写代码交给默认助手，Claude 只负责派活、检查和合并。
+              </p>
+            </div>
+            <Switch
+              id="collab-delegate"
+              checked={cfg.delegateExecution}
+              onCheckedChange={(delegateExecution) =>
+                onUpdate({ delegateExecution })
+              }
             />
           </div>
 

@@ -3,6 +3,7 @@ import {
   ArrowRight,
   FolderPlus,
   Maximize2,
+  MessageCircle,
   MessageSquarePlus,
   Minus,
   PanelLeft,
@@ -30,6 +31,7 @@ interface Props {
   onToggleSidebar: () => void
   onBack?: () => void
   onNewConversation: () => void
+  onNewScratchConversation?: () => void
   onAddProject: () => void
   onOpenSettings: () => void
 }
@@ -93,6 +95,7 @@ export function AppChrome({
   onToggleSidebar,
   onBack,
   onNewConversation,
+  onNewScratchConversation,
   onAddProject,
   onOpenSettings
 }: Props) {
@@ -184,6 +187,7 @@ export function AppChrome({
                 sidebarVisible={sidebarVisible}
                 onToggleSidebar={onToggleSidebar}
                 onNewConversation={onNewConversation}
+                onNewScratchConversation={onNewScratchConversation}
                 onAddProject={onAddProject}
                 onOpenSettings={onOpenSettings}
                 onMinimize={minimize}
@@ -231,6 +235,7 @@ function ChromeMenu({
   sidebarVisible,
   onToggleSidebar,
   onNewConversation,
+  onNewScratchConversation,
   onAddProject,
   onOpenSettings,
   onMinimize,
@@ -243,6 +248,7 @@ function ChromeMenu({
   sidebarVisible: boolean
   onToggleSidebar: () => void
   onNewConversation: () => void
+  onNewScratchConversation?: () => void
   onAddProject: () => void
   onOpenSettings: () => void
   onMinimize: () => void
@@ -268,6 +274,13 @@ function ChromeMenu({
               <span>新对话</span>
               <DropdownMenuShortcut>Ctrl N</DropdownMenuShortcut>
             </DropdownMenuItem>
+            {onNewScratchConversation && (
+              <DropdownMenuItem onSelect={onNewScratchConversation}>
+                <MessageCircle />
+                <span>临时对话</span>
+                <DropdownMenuShortcut>Ctrl Shift N</DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={onAddProject}>
               <FolderPlus />
               <span>添加项目</span>

@@ -100,6 +100,9 @@ pub struct CollabRuntimeSettings {
     pub max_workers: u32,
     #[serde(default = "default_max_challenge_rounds")]
     pub max_challenge_rounds: u32,
+    /// Claude only dispatches/reviews/merges; planning and coding go to `default_provider`.
+    #[serde(default)]
+    pub delegate_execution: bool,
 }
 
 impl CollabRuntimeSettings {
@@ -153,7 +156,8 @@ impl CollabRuntimeSettings {
             "effectivePermissionPolicy": effective.permission_policy,
             "effectiveFullAccess": effective.full_access,
             "maxWorkers": self.max_workers,
-            "maxChallengeRounds": self.max_challenge_rounds
+            "maxChallengeRounds": self.max_challenge_rounds,
+            "delegateExecution": self.delegate_execution
         })
     }
 
@@ -187,6 +191,7 @@ impl Default for CollabRuntimeSettings {
             session_permission_mode: None,
             max_workers: default_max_workers(),
             max_challenge_rounds: default_max_challenge_rounds(),
+            delegate_execution: false,
         }
     }
 }
@@ -287,6 +292,8 @@ pub struct BoardMessage {
     pub text: String,
     #[serde(default)]
     pub reply_to_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
     pub created_at: String,
 }
 
@@ -320,6 +327,19 @@ pub struct SwarmWorker {
     pub permission_caveat: Option<String>,
     #[serde(default)]
     pub clear_on_new_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
+    /// Confirmed outcome of the initial fork request. Old or pending workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_seqs: Vec<u64>,
     pub status: String,
     #[serde(default)]
     pub external_session_id: Option<String>,
@@ -327,6 +347,8 @@ pub struct SwarmWorker {
     pub config_options: Vec<WorkerConfigOption>,
     #[serde(default)]
     pub entries: Vec<NormalizedEntry>,
+    #[serde(skip)]
+    pub(super) turn_start_seq: u64,
     #[serde(default)]
     pub changed_files: Vec<FileChangeRecord>,
     #[serde(default)]
@@ -997,5 +1019,74 @@ mod tests {
         assert!(normalize_worker_name("coordinator-2").is_err());
         assert!(normalize_worker_name("../escape").is_err());
         assert!(normalize_worker_name(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn board_message_and_swarm_worker_handoff_fields_are_backwards_compatible() {
+        // Legacy JSON missing all new handoff/spill fields deserializes cleanly.
+        let legacy_msg = serde_json::json!({
+            "seq": 2,
+            "id": "m-2",
+            "swarmId": "sw-1",
+            "author": "architect",
+            "mentions": ["all"],
+            "tags": ["DECISION"],
+            "text": "[DECISION] Use SQLite",
+            "createdAt": "2026-12-09T00:00:00Z"
+        });
+        let msg: BoardMessage = serde_json::from_value(legacy_msg).unwrap();
+        assert_eq!(msg.spill_path, None);
+        let serialized_msg = serde_json::to_value(&msg).unwrap();
+        assert!(serialized_msg.get("spillPath").is_none());
+
+        let mut msg_with_spill = msg.clone();
+        msg_with_spill.spill_path = Some("/tmp/sw-1.spills/board-2.md".into());
+        let spill_json = serde_json::to_value(&msg_with_spill).unwrap();
+        assert_eq!(spill_json["spillPath"], "/tmp/sw-1.spills/board-2.md");
+
+        let legacy_worker = serde_json::json!({
+            "id": "w-1",
+            "name": "coder",
+            "role": "Backend",
+            "provider": "codex",
+            "protocol": "native_codex",
+            "workspaceMode": "inherit",
+            "cwd": "/repo",
+            "writeAllowed": true,
+            "permissionPolicy": "auto_allow",
+            "status": "idle",
+            "createdAt": "2026-12-09T00:00:00Z",
+            "updatedAt": "2026-12-09T00:00:00Z"
+        });
+        let mut worker: SwarmWorker = serde_json::from_value(legacy_worker).unwrap();
+        assert_eq!(worker.context_mode, None);
+        assert_eq!(worker.forked_from, None);
+        assert_eq!(worker.context_note, None);
+        assert!(worker.evidence_refs.is_empty());
+        assert!(worker.context_seqs.is_empty());
+
+        let empty_json = serde_json::to_value(&worker).unwrap();
+        assert!(empty_json.get("contextMode").is_none());
+        assert!(empty_json.get("forkedFrom").is_none());
+        assert!(empty_json.get("contextNote").is_none());
+        assert!(empty_json.get("evidenceRefs").is_none());
+        assert!(empty_json.get("contextSeqs").is_none());
+
+        worker.context_mode = Some("fork".into());
+        worker.forked_from = Some("lead".into());
+        worker.context_note = Some("Auth uses RS256".into());
+        worker.evidence_refs = vec!["src/auth.rs:42".into(), "#2".into()];
+        worker.context_seqs = vec![2, 5];
+        let populated = serde_json::to_value(&worker).unwrap();
+        assert_eq!(populated["contextMode"], "fork");
+        assert_eq!(populated["forkedFrom"], "lead");
+        assert_eq!(populated["contextNote"], "Auth uses RS256");
+        assert_eq!(
+            populated["evidenceRefs"],
+            serde_json::json!(["src/auth.rs:42", "#2"])
+        );
+        assert_eq!(populated["contextSeqs"], serde_json::json!([2, 5]));
+        let roundtrip: SwarmWorker = serde_json::from_value(populated).unwrap();
+        assert_eq!(roundtrip, worker);
     }
 }

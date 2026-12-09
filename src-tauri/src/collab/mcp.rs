@@ -308,13 +308,18 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
 
     let swarm_board_read = json!({
         "name": "swarm_board_read",
-        "description": "Read shared message board messages since a given #seq along with worker statuses and pending permissions.",
+        "description": "Read shared message board messages since a given #seq, or fetch exact messages in full by #seq (seqs), along with worker statuses and pending permissions.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "swarmId": { "type": "string" },
                 "sinceSeq": { "type": "integer", "minimum": 0 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "seqs": {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 1 },
+                    "description": "Fetch exact board messages by #seq in full (Inline & Spill retrieval)."
+                }
             },
             "required": ["swarmId"],
             "additionalProperties": false
@@ -382,7 +387,30 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
                         "model": { "type": "string" },
                         "thoughtLevel": { "type": "string" },
                         "mode": { "type": "string" },
-                        "clearOnNewTask": { "type": "boolean" }
+                        "clearOnNewTask": { "type": "boolean" },
+                        "contextMode": {
+                            "type": "string",
+                            "enum": ["handoff", "minimal", "fork"],
+                            "description": "Startup context mode: handoff (default), minimal (independent verifier), or fork (native session fork from forkFromWorker with structured fallback)."
+                        },
+                        "forkFromWorker": {
+                            "type": "string",
+                            "description": "Source worker for contextMode='fork'. Omit to request the main Claude session."
+                        },
+                        "contextNote": {
+                            "type": "string",
+                            "description": "Concise inline fact/conclusion note (<= 150 words) handed off to the worker."
+                        },
+                        "evidenceRefs": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Traceable evidence references (file:line, #seq, or spill paths) to read on demand."
+                        },
+                        "contextSeqs": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "description": "Pinned board #seq entries included inline (or with spill pointer if long)."
+                        }
                     },
                     "required": ["swarmId", "name", "role", "provider", "brief"],
                     "additionalProperties": false
@@ -397,7 +425,21 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
                         "swarmId": { "type": "string" },
                         "workerName": { "type": "string" },
                         "message": { "type": "string" },
-                        "challenge": { "type": "boolean" }
+                        "challenge": { "type": "boolean" },
+                        "contextNote": {
+                            "type": "string",
+                            "description": "Concise inline fact/conclusion note (<= 150 words) prepended to the follow-up message."
+                        },
+                        "evidenceRefs": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Traceable evidence references (file:line, #seq, or spill paths)."
+                        },
+                        "contextSeqs": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "description": "Pinned board #seq entries attached inline (or with spill pointer if long)."
+                        }
                     },
                     "required": ["swarmId", "workerName", "message"],
                     "additionalProperties": false
@@ -407,7 +449,7 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
             swarm_board_read,
             {
                 "name": "swarm_wait",
-                "description": "Sleep zero-polling until workers finish (with waitForIdle=true), non-coordinator board messages arrive after sinceSeq, or a permission/auth prompt requires attention.",
+                "description": "Wait for workers to finish (waitForIdle=true), new board messages, or permissions/auth. Long messages arrive as excerpts. Fetch originals with swarm_board_read(seqs=[...]).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1075,6 +1117,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -1093,6 +1140,11 @@ mod tests {
                     thought_level: None,
                     mode: None,
                     clear_on_new_task: None,
+                    context_mode: None,
+                    fork_from_worker: None,
+                    context_note: None,
+                    evidence_refs: None,
+                    context_seqs: None,
                 },
                 None
             ),
@@ -1131,6 +1183,160 @@ mod tests {
         let workers = wait_json["workersSummary"].as_array().unwrap();
         assert_eq!(workers.len(), 2);
         assert!(workers.iter().all(|w| w["status"] == json!("idle")));
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_exposes_handoff_schemas_and_board_read_targeted_seqs() {
+        let coord_tools = tools_list(false)["tools"].as_array().unwrap().clone();
+        let worker_tools = tools_list(true)["tools"].as_array().unwrap().clone();
+
+        // Both coordinator and worker see `swarm_board_read.seqs`.
+        for tools in [&coord_tools, &worker_tools] {
+            let read_tool = tools
+                .iter()
+                .find(|t| t["name"] == "swarm_board_read")
+                .unwrap();
+            assert_eq!(
+                read_tool["inputSchema"]["properties"]["seqs"]["type"],
+                json!("array")
+            );
+            assert_eq!(
+                read_tool["inputSchema"]["properties"]["seqs"]["items"]["type"],
+                json!("integer")
+            );
+        }
+
+        // Coordinator sees handoff fields on `swarm_add_worker` and `swarm_send`.
+        let add_tool = coord_tools
+            .iter()
+            .find(|t| t["name"] == "swarm_add_worker")
+            .unwrap();
+        let add_props = &add_tool["inputSchema"]["properties"];
+        assert_eq!(
+            add_props["contextMode"]["enum"],
+            json!(["handoff", "minimal", "fork"])
+        );
+        assert_eq!(add_props["forkFromWorker"]["type"], json!("string"));
+        assert_eq!(add_props["contextNote"]["type"], json!("string"));
+        assert_eq!(add_props["evidenceRefs"]["type"], json!("array"));
+        assert_eq!(add_props["contextSeqs"]["type"], json!("array"));
+
+        let send_tool = coord_tools
+            .iter()
+            .find(|t| t["name"] == "swarm_send")
+            .unwrap();
+        let send_props = &send_tool["inputSchema"]["properties"];
+        assert_eq!(send_props["contextNote"]["type"], json!("string"));
+        assert_eq!(send_props["evidenceRefs"]["type"], json!("array"));
+        assert_eq!(send_props["contextSeqs"]["type"], json!("array"));
+
+        // Functional MCP test: post short + long (spilled) messages and retrieve via `seqs` ignoring `sinceSeq`.
+        let tmp = TempDir::new("claudinal-mcp-seqs");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Targeted Read".into(),
+                goal: "Test Inline & Spill retrieval".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: None,
+                max_challenge_rounds: None,
+                settings: None,
+            })
+            .await
+            .unwrap();
+
+        let long_body = format!("[RESULT] Detailed audit: {}", "x".repeat(1500));
+        broker
+            .post_board(
+                crate::collab::broker::CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("architect".into()),
+                    text: "[DECISION] Keep protocol stateless".into(),
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        broker
+            .post_board(
+                crate::collab::broker::CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("coder".into()),
+                    text: "[STATUS] working on handler".into(),
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        broker
+            .post_board(
+                crate::collab::broker::CollabPostBoardRequest {
+                    swarm_id: swarm.id.clone(),
+                    author: Some("auditor".into()),
+                    text: long_body.clone(),
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let cfg = McpConfig {
+            role: "worker".into(),
+            broker_url: None,
+            broker_token: None,
+            swarm_id: Some(swarm.id.clone()),
+            worker_name: Some("verifier".into()),
+            runtime_cwd: Some(work_dir.display().to_string()),
+            runtime_session_id: None,
+            settings: CollabRuntimeSettings::default(),
+        };
+        let responses = run_mcp_session(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "swarm_board_read",
+                    "arguments": {
+                        "swarmId": swarm.id,
+                        "sinceSeq": 999,
+                        "seqs": [3, 1, 3, 99]
+                    }
+                }
+            })],
+            cfg,
+            Some(broker.clone()),
+        )
+        .await;
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0]["result"].get("isError").is_none());
+        let payload: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let msgs = payload["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["seq"], json!(1));
+        assert_eq!(msgs[0]["text"], json!("[DECISION] Keep protocol stateless"));
+        assert!(msgs[0].get("spillPath").is_none());
+        assert_eq!(msgs[1]["seq"], json!(3));
+        assert_eq!(msgs[1]["text"], json!(long_body));
+        let spill_path = msgs[1]["spillPath"].as_str().unwrap();
+        assert!(std::path::Path::new(spill_path).is_file());
 
         broker.shutdown().await;
     }

@@ -120,6 +120,11 @@ pub fn v2_storage_root() -> Result<PathBuf> {
     Ok(claudinal_dir()?.join("collaboration-v2"))
 }
 
+#[allow(dead_code)]
+pub fn swarms_dir() -> Result<PathBuf> {
+    Ok(v2_storage_root()?.join("swarms"))
+}
+
 fn runtime_sessions_path() -> Result<PathBuf> {
     Ok(storage_root()?.join("runtime-sessions.json"))
 }
@@ -205,6 +210,25 @@ pub fn swarm_board_jsonl_path_in(dir: &Path, swarm_id: &str) -> Result<PathBuf> 
     Ok(dir.join(format!("{swarm_id}.board.jsonl")))
 }
 
+pub fn swarm_spills_dir_in(dir: &Path, swarm_id: &str) -> Result<PathBuf> {
+    validate_id(swarm_id)?;
+    Ok(dir.join(format!("{swarm_id}.spills")))
+}
+
+pub fn write_swarm_spill_in(
+    dir: &Path,
+    swarm_id: &str,
+    name: &str,
+    content: &str,
+) -> Result<PathBuf> {
+    validate_spill_filename(name)?;
+    let spills_dir = swarm_spills_dir_in(dir, swarm_id)?;
+    std::fs::create_dir_all(&spills_dir).map_err(Error::from)?;
+    let path = spills_dir.join(name);
+    atomic_write_str(&path, content)?;
+    Ok(path)
+}
+
 pub fn write_swarm_in(dir: &Path, swarm: &mut SwarmSession) -> Result<()> {
     validate_id(&swarm.id)?;
     std::fs::create_dir_all(dir).map_err(Error::from)?;
@@ -280,12 +304,14 @@ pub fn delete_swarm_in(dir: &Path, swarm_id: &str) -> Result<bool> {
     let path = swarm_path_in(dir, swarm_id)?;
     let existed = path.is_file();
     if !existed {
-        // Still clean up any stray board jsonl if present.
+        // Still clean up any stray board jsonl or spilled artifacts if present.
         let _ = remove_file_if_exists(&swarm_board_jsonl_path_in(dir, swarm_id)?);
+        let _ = remove_dir_if_exists(&swarm_spills_dir_in(dir, swarm_id)?);
         return Ok(false);
     }
     remove_file_if_exists(&path)?;
     remove_file_if_exists(&swarm_board_jsonl_path_in(dir, swarm_id)?)?;
+    remove_dir_if_exists(&swarm_spills_dir_in(dir, swarm_id)?)?;
     Ok(true)
 }
 
@@ -313,6 +339,14 @@ fn remove_run_dir_if_exists(run_id: &str) -> Result<()> {
 
 fn remove_file_if_exists(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::from(err)),
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(Error::from(err)),
@@ -410,6 +444,21 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
     }
 }
 
+fn validate_spill_filename(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Other(format!("invalid spill filename: {name}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +537,7 @@ mod tests {
             tags: vec!["DECISION".into()],
             text: "@reviewer [DECISION] ship stage 1".into(),
             reply_to_seq: None,
+            spill_path: None,
             created_at: now_rfc3339(),
         };
         append_board_jsonl_in(&dir, "swarm-alpha", &msg).unwrap();
@@ -523,5 +573,59 @@ mod tests {
         assert!(swarm_path_in(&temp.0, "../evil").is_err());
         assert!(swarm_path_in(&temp.0, "").is_err());
         assert!(swarm_path_in(&temp.0, "foo/bar").is_err());
+    }
+
+    #[test]
+    fn swarm_spill_write_validation_and_delete_cleanup() {
+        let temp = TempDir::new("claudinal-swarm-spills");
+        let dir = temp.0.join("swarms");
+        let work = temp.0.join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut sw = sample_swarm("swarm-spill-1", &work.to_string_lossy(), None);
+        write_swarm_in(&dir, &mut sw).unwrap();
+
+        let spill_path =
+            write_swarm_spill_in(&dir, "swarm-spill-1", "board-7.md", "full detailed body")
+                .unwrap();
+        assert!(spill_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&spill_path).unwrap(),
+            "full detailed body"
+        );
+        assert_eq!(
+            spill_path.parent().unwrap(),
+            swarm_spills_dir_in(&dir, "swarm-spill-1").unwrap()
+        );
+
+        // Reject unsafe spill filenames and invalid swarm IDs.
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.md",
+            "sub/file.md",
+            "a..b.md",
+            "a b.md",
+        ] {
+            assert!(
+                write_swarm_spill_in(&dir, "swarm-spill-1", bad_name, "x").is_err(),
+                "expected invalid spill filename '{bad_name}' to fail"
+            );
+        }
+        assert!(swarm_spills_dir_in(&dir, "../evil").is_err());
+
+        // `list_swarms_in` ignores the `.spills` directory cleanly.
+        assert_eq!(list_swarms_in(&dir, None).unwrap().len(), 1);
+
+        // Deleting swarm removes `.json`, `.board.jsonl`, AND `.spills/` directory.
+        assert!(delete_swarm_in(&dir, "swarm-spill-1").unwrap());
+        assert!(!swarm_spills_dir_in(&dir, "swarm-spill-1").unwrap().exists());
+
+        // Even when `.json` does not exist, delete cleans up stray `.spills/` directories.
+        let stray = write_swarm_spill_in(&dir, "swarm-stray", "handoff-coder.md", "stray").unwrap();
+        assert!(stray.is_file());
+        assert!(!delete_swarm_in(&dir, "swarm-stray").unwrap());
+        assert!(!swarm_spills_dir_in(&dir, "swarm-stray").unwrap().exists());
     }
 }

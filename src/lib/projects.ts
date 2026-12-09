@@ -5,6 +5,14 @@ export interface Project {
   cwd: string
   name: string
   lastUsedAt: number
+  /** 临时对话：不绑定用户项目，cwd 为设置中的临时对话目录。 */
+  kind?: "scratch"
+}
+
+export const SCRATCH_PROJECT_NAME = "临时对话"
+
+export function isScratchProject(p: Pick<Project, "kind"> | null | undefined): boolean {
+  return p?.kind === "scratch"
 }
 
 function load(): Project[] {
@@ -35,7 +43,15 @@ function basename(p: string): string {
 }
 
 function normalize(p: string): string {
-  return p.replace(/\\/g, "/").replace(/\/+$/, "")
+  const path = p.startsWith("/") && !p.startsWith("//") ? p : p.replace(/\\/g, "/")
+  const trimmed = path.replace(/\/+$/, "")
+  if (/^[a-z]:$/i.test(trimmed)) return trimmed + "/"
+  return trimmed || "/"
+}
+
+function projectPathKey(cwd: string): string {
+  const path = normalize(cwd)
+  return /^(?:[a-z]:\/|\/\/)/i.test(path) ? path.toLowerCase() : path
 }
 
 export function listProjects(): Project[] {
@@ -43,24 +59,27 @@ export function listProjects(): Project[] {
   return load().reverse()
 }
 
-export function addProject(cwd: string): Project {
+export function addProject(cwd: string, kind?: Project["kind"]): Project {
   const cwdNorm = normalize(cwd)
+  const key = projectPathKey(cwdNorm)
   const list = load()
-  const existing = list.find((p) => p.cwd === cwdNorm)
-  if (existing) {
-    existing.lastUsedAt = Date.now()
-    save(list)
-    return existing
+  const existing = list.find((p) => projectPathKey(p.cwd) === key)
+  const project = existing ?? { id: uuid(), cwd: cwdNorm, name: basename(cwdNorm), lastUsedAt: 0 }
+  project.cwd = normalize(project.cwd)
+  project.lastUsedAt = Date.now()
+  if (kind === "scratch") {
+    for (const previous of list) {
+      if (previous.kind === "scratch" && previous !== project) {
+        delete previous.kind
+        previous.name = basename(previous.cwd)
+      }
+    }
+    project.kind = kind
+    project.name = SCRATCH_PROJECT_NAME
   }
-  const proj: Project = {
-    id: uuid(),
-    cwd: cwdNorm,
-    name: basename(cwdNorm),
-    lastUsedAt: Date.now()
-  }
-  list.push(proj)
+  if (!existing) list.push(project)
   save(list)
-  return proj
+  return project
 }
 
 export function touchProject(id: string) {

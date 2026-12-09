@@ -1372,6 +1372,15 @@ pub async fn rewind_session_files(
         .await
 }
 
+/// 临时对话（不绑定项目）的默认工作目录：`<安装目录或便携版目录>/.claudinal/chats`。
+#[tauri::command]
+pub async fn scratch_default_dir() -> Result<String> {
+    Ok(crate::app_paths::claudinal_dir()?
+        .join("chats")
+        .to_string_lossy()
+        .into_owned())
+}
+
 #[tauri::command]
 pub async fn create_dir(path: String) -> Result<()> {
     let p = std::path::PathBuf::from(&path);

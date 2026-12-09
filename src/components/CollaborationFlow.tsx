@@ -3137,6 +3137,25 @@ function WorkerWorkbenchTabView({
         : `上下文 ${formatCompactTokens(activeWorker.usage.usedTokens)}`
     )
   }
+  if (activeWorker.contextMode === "minimal") {
+    facts.push("独立核验")
+  } else if (activeWorker.contextMode === "fork" && activeWorker.forked != null) {
+    const source = activeWorker.forkedFrom?.trim() || "主会话"
+    facts.push(activeWorker.forked ? `延续自 ${source}` : `交接自 ${source}`)
+  }
+
+  const contextNote = activeWorker.contextNote
+    ? stripSemanticTags(activeWorker.contextNote)
+    : ""
+  const evidenceRefs = Array.from(
+    new Set(
+      [
+        ...(activeWorker.evidenceRefs ?? []).map((ref) => ref.trim()).filter(Boolean),
+        ...(activeWorker.contextSeqs ?? []).map((seq) => `#${seq}`)
+      ]
+    )
+  )
+  const hasHandoffContext = contextNote.length > 0 || evidenceRefs.length > 0
 
   const visibleEntries = activeWorker.entries.filter(isVisibleWorkerEntry)
 
@@ -3276,6 +3295,14 @@ function WorkerWorkbenchTabView({
             </div>
           )}
 
+          {hasHandoffContext && (
+            <WorkerHandoffContextCard
+              key={activeWorker.id}
+              contextNote={contextNote}
+              evidenceRefs={evidenceRefs}
+            />
+          )}
+
           {visibleEntries.length === 0 ? (
             <div className="py-10 text-center text-xs text-muted-foreground">
               {activeWorker.status === "working" ||
@@ -3362,6 +3389,52 @@ function WorkerWorkbenchTabView({
         </div>
       </div>
     </div>
+  )
+}
+
+function WorkerHandoffContextCard({
+  contextNote,
+  evidenceRefs
+}: {
+  contextNote: string
+  evidenceRefs: readonly string[]
+}) {
+  return (
+    <details
+      className="group/handoff rounded-md border bg-muted/15 px-3 py-2 text-xs"
+    >
+      <summary className="flex cursor-pointer select-none list-none items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground">
+        <ChevronRight className="size-3 shrink-0 transition-transform group-open/handoff:rotate-90" />
+        <span>交接背景</span>
+        {evidenceRefs.length > 0 && (
+          <span className="ml-auto tabular-nums text-muted-foreground/80">
+            {evidenceRefs.length} 处参考
+          </span>
+        )}
+      </summary>
+      <div className="mt-1.5 space-y-1.5 pl-4">
+        {contextNote && (
+          <ExpandableText
+            text={contextNote}
+            limit={140}
+            className="text-foreground/85"
+          />
+        )}
+        {evidenceRefs.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1">
+            {evidenceRefs.map((ref) => (
+              <code
+                key={ref}
+                className="max-w-full truncate rounded border bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                title={ref}
+              >
+                {ref}
+              </code>
+            ))}
+          </div>
+        )}
+      </div>
+    </details>
   )
 }
 

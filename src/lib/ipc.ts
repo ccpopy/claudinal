@@ -482,6 +482,10 @@ export async function createDir(path: string): Promise<void> {
   return invoke("create_dir", { path })
 }
 
+export async function scratchDefaultDir(): Promise<string> {
+  return invoke<string>("scratch_default_dir")
+}
+
 export function pathExists(path: string): Promise<boolean>
 export function pathExists(path: string, details: true): Promise<LocalPathInfo>
 export function pathExists(path: string, details?: true): Promise<boolean | LocalPathInfo> {
@@ -1020,8 +1024,11 @@ export interface BoardMessage {
   tags: string[]
   text: string
   replyToSeq?: number | null
+  spillPath?: string | null
   createdAt: string
 }
+
+export type CollabContextMode = "handoff" | "minimal" | "fork"
 
 export interface SwarmWorker {
   id: string
@@ -1040,6 +1047,12 @@ export interface SwarmWorker {
   permissionPolicy: string
   permissionCaveat?: string | null
   clearOnNewTask: boolean
+  contextMode?: CollabContextMode | string | null
+  forkedFrom?: string | null
+  forked?: boolean | null
+  contextNote?: string | null
+  evidenceRefs?: string[]
+  contextSeqs?: number[]
   status: string
   externalSessionId?: string | null
   configOptions: WorkerConfigOption[]
@@ -1120,6 +1133,11 @@ export interface CollabAddWorkerRequest {
   thoughtLevel?: string | null
   mode?: string | null
   clearOnNewTask?: boolean | null
+  contextMode?: CollabContextMode | null
+  forkFromWorker?: string | null
+  contextNote?: string | null
+  evidenceRefs?: string[] | null
+  contextSeqs?: number[] | null
 }
 
 export interface CollabSendWorkerRequest {
@@ -1127,6 +1145,9 @@ export interface CollabSendWorkerRequest {
   workerName: string
   message: string
   challenge?: boolean | null
+  contextNote?: string | null
+  evidenceRefs?: string[] | null
+  contextSeqs?: number[] | null
 }
 
 export interface CollabPostBoardRequest {

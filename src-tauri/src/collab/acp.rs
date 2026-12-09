@@ -169,6 +169,7 @@ pub struct AcpAuthMethod {
 pub struct AcpAgentCapabilities {
     pub load_session: bool,
     pub supports_resume: bool,
+    pub supports_fork: bool,
     pub supports_close: bool,
     pub supports_additional_directories: bool,
     pub supports_system_prompt: bool,
@@ -831,6 +832,56 @@ impl AcpClient {
         Ok(res)
     }
 
+    pub async fn session_fork(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: Vec<AcpMcpServer>,
+    ) -> AcpResult<AcpSessionInfo> {
+        let mut params = serde_json::Map::new();
+        params.insert("sessionId".into(), json!(session_id));
+        params.insert("cwd".into(), json!(cwd));
+        params.insert(
+            "mcpServers".into(),
+            serde_json::to_value(&mcp_servers).unwrap_or_else(|_| json!([])),
+        );
+        if self.config.is_antigravity {
+            params.insert(
+                "_meta".into(),
+                json!({
+                    "antigravity": {
+                        "disabledTools": ["run_workflow"]
+                    }
+                }),
+            );
+        }
+
+        let raw = self
+            .send_request(
+                "session/fork",
+                Value::Object(params),
+                Some(DEFAULT_RPC_TIMEOUT),
+            )
+            .await?;
+
+        let forked_session_id = pick_str(&raw, &["sessionId", "session_id"])
+            .filter(|id| !id.trim().is_empty() && id != session_id)
+            .ok_or_else(|| {
+                AcpError::Protocol("session/fork did not return a new sessionId".into())
+            })?;
+        let config_options = parse_session_config_options(&raw);
+        let meta = raw.get("_meta").cloned();
+
+        *self.shared.active_session_id.lock().unwrap() = Some(forked_session_id.clone());
+
+        Ok(AcpSessionInfo {
+            session_id: forked_session_id,
+            config_options,
+            meta,
+            system_prompt_accepted: false,
+        })
+    }
+
     pub async fn session_set_config_option(
         &self,
         session_id: &str,
@@ -1249,6 +1300,9 @@ fn parse_initialize_result(raw: Value) -> AcpInitializeResult {
         supports_resume: session_caps
             .and_then(|s| pick_value(s, &["resume"]))
             .is_some(),
+        supports_fork: session_caps
+            .and_then(|s| pick_value(s, &["fork"]))
+            .is_some_and(|v| v.is_object() || v.as_bool() == Some(true)),
         supports_close: session_caps
             .and_then(|s| pick_value(s, &["close"]))
             .is_some(),
@@ -1643,6 +1697,13 @@ mod tests {
 
             match method {
                 "initialize" => {
+                    let mut session_caps = serde_json::Map::new();
+                    session_caps.insert("resume".into(), json!({}));
+                    if mode != "no_fork" {
+                        session_caps.insert("fork".into(), json!({}));
+                    }
+                    session_caps.insert("close".into(), json!({}));
+                    session_caps.insert("additionalDirectories".into(), json!({}));
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -1651,11 +1712,7 @@ mod tests {
                             "agentInfo": { "name": "Mock ACP Agent", "version": "1.2.3" },
                             "agentCapabilities": {
                                 "loadSession": true,
-                                "sessionCapabilities": {
-                                    "resume": {},
-                                    "close": {},
-                                    "additionalDirectories": {}
-                                },
+                                "sessionCapabilities": Value::Object(session_caps),
                                 "_meta": {
                                     "antigravity": {
                                         "systemPrompt": { "append": true }
@@ -1769,6 +1826,36 @@ mod tests {
                     );
                 }
                 "session/prompt" => {
+                    if let Ok(log_path) = std::env::var("CLAUDINAL_MOCK_ACP_PROMPT_LOG") {
+                        if let Some(prompt_text) =
+                            msg.pointer("/params/prompt/0/text").and_then(Value::as_str)
+                        {
+                            let sid = msg
+                                .pointer("/params/sessionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log_path)
+                            {
+                                let _ = writeln!(
+                                    f,
+                                    "{}",
+                                    json!({ "sessionId": sid, "prompt": prompt_text })
+                                );
+                            }
+                        }
+                    }
+                    if mode == "empty_reply" {
+                        write_frame(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
                     if mode == "prompt_auth_error" {
                         write_frame(
                             &mut stdout,
@@ -1787,6 +1874,24 @@ mod tests {
                         .pointer("/params/sessionId")
                         .and_then(Value::as_str)
                         .unwrap_or("mock-sess-1");
+
+                    if msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.ends_with("Return long report"))
+                    {
+                        for part in ["证".repeat(70000), "REPORT_TAIL".into()] {
+                            write_frame(
+                                &mut stdout,
+                                &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":part}}}}),
+                            );
+                        }
+                        write_frame(
+                            &mut stdout,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                        );
+                        continue;
+                    }
 
                     // Emit diagnostic noise line (must be ignored safely by client).
                     writeln!(stdout, "non-json diagnostic banner").unwrap();
@@ -1970,10 +2075,72 @@ mod tests {
                         &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                     );
                 }
+                "session/resume" if mode == "resume_error" => {
+                    write_frame(
+                        &mut stdout,
+                        &json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602,"message":"session not found"}}),
+                    );
+                }
                 "session/resume" => {
                     write_frame(
                         &mut stdout,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": { "resumed": true } }),
+                    );
+                }
+                "session/fork" => {
+                    if mode == "fork_error" {
+                        write_frame(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "session/fork failed"
+                                }
+                            }),
+                        );
+                        continue;
+                    }
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let src_sid = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    write_frame(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": if mode == "echo_fork_id" { src_sid.to_string() } else { format!("mock-fork-{src_sid}") },
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "currentValue": "gemini-4-neon",
+                                        "options": [
+                                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "mode",
+                                        "name": "Mode",
+                                        "category": "mode",
+                                        "currentValue": "default",
+                                        "options": [
+                                            { "value": "default", "name": "Default" },
+                                            { "value": "plan", "name": "Plan" }
+                                        ]
+                                    }
+                                ],
+                                "_meta": {
+                                    "forkedFrom": src_sid,
+                                    "receivedParams": params
+                                }
+                            }
+                        }),
                     );
                 }
                 _ => {}
@@ -2267,5 +2434,80 @@ IF EXIST "%~dp0\node.exe" (
                 r"C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn acp_supports_fork_discovery_and_session_fork_roundtrip() {
+        // 1) Normal mock advertises `sessionCapabilities.fork` and completes `session/fork` RPC.
+        let (client, _updates, _perms) = spawn_mock("normal", true);
+        let init = client.initialize().await.unwrap();
+        assert!(init.capabilities.supports_fork);
+
+        let mut mcp_env = HashMap::new();
+        mcp_env.insert("CLAUDINAL_COLLAB_ROLE".into(), "worker".into());
+        let mcp = AcpMcpServer::stdio(
+            "claudinal_collab",
+            "claudinal.exe",
+            vec!["--collab-mcp-server".into()],
+            mcp_env,
+        );
+
+        let forked = client
+            .session_fork("src-sess-42", "/workspace/demo", vec![mcp])
+            .await
+            .unwrap();
+        assert_eq!(forked.session_id, "mock-fork-src-sess-42");
+        assert!(!forked.system_prompt_accepted);
+        assert_eq!(forked.config_options.len(), 2);
+        let meta = forked.meta.unwrap();
+        assert_eq!(meta["forkedFrom"], json!("src-sess-42"));
+        assert_eq!(meta["receivedParams"]["sessionId"], json!("src-sess-42"));
+        assert_eq!(meta["receivedParams"]["cwd"], json!("/workspace/demo"));
+        assert_eq!(
+            meta["receivedParams"]["mcpServers"][0]["env"],
+            json!([{ "name": "CLAUDINAL_COLLAB_ROLE", "value": "worker" }])
+        );
+        assert_eq!(
+            meta["receivedParams"]["_meta"]["antigravity"]["disabledTools"],
+            json!(["run_workflow"])
+        );
+        assert_eq!(
+            client.shared.active_session_id.lock().unwrap().as_deref(),
+            Some("mock-fork-src-sess-42")
+        );
+        client.shutdown().await;
+
+        // 2) Agent omitting `sessionCapabilities.fork` sets `supports_fork == false`.
+        let (no_fork_client, _u2, _p2) = spawn_mock("no_fork", false);
+        let no_fork_init = no_fork_client.initialize().await.unwrap();
+        assert!(!no_fork_init.capabilities.supports_fork);
+        no_fork_client.shutdown().await;
+
+        // 3) `session/fork` RPC failure surfaces clean `AcpError::Rpc`.
+        let (err_client, _u3, _p3) = spawn_mock("fork_error", false);
+        let err_init = err_client.initialize().await.unwrap();
+        assert!(err_init.capabilities.supports_fork);
+        let err = err_client
+            .session_fork("src-sess-42", "/workspace/demo", vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AcpError::Rpc { code: -32601, .. }));
+        err_client.shutdown().await;
+
+        let (echo_client, _u4, _p4) = spawn_mock("echo_fork_id", false);
+        echo_client.initialize().await.unwrap();
+        assert!(matches!(
+            echo_client
+                .session_fork("source", "/workspace/demo", vec![])
+                .await,
+            Err(AcpError::Protocol(_))
+        ));
+        assert!(echo_client
+            .shared
+            .active_session_id
+            .lock()
+            .unwrap()
+            .is_none());
+        echo_client.shutdown().await;
     }
 }

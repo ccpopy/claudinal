@@ -439,6 +439,11 @@ impl Manager {
             .arg("stream-json")
             .arg("--include-partial-messages")
             .arg("--verbose");
+        if capabilities::from_help("--append-system-prompt", &help) == Support::Supported {
+            cmd.arg("--append-system-prompt").arg(
+                "When delegating, continue with the same available agent for follow-ups. Give related agents concise findings and evidence references. Fork only when substantial shared history is needed. Give independent reviewers the question and raw evidence so they can form their own conclusions.",
+            );
+        }
         if capabilities::from_help("--include-hook-events", &help) == Support::Supported {
             cmd.arg("--include-hook-events");
         }

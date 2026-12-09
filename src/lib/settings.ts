@@ -34,6 +34,8 @@ export interface AppSettings {
   autoSessionTitle?: boolean
   // 流式回复逐字渐显；系统开启「减弱动态效果」时由 CSS 自动停用。
   streamReveal?: boolean
+  // 临时对话（不绑定项目）的工作目录；空串表示默认 `<安装目录>/.claudinal/chats`。
+  scratchDir?: string
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -47,7 +49,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   promptSuggestionsEnabled: false,
   computerUseEnabled: false,
   autoSessionTitle: true,
-  streamReveal: true
+  streamReveal: true,
+  scratchDir: ""
 }
 
 export function loadSettings(): AppSettings {
@@ -64,6 +67,7 @@ export function loadSettings(): AppSettings {
       merged.computerUseEnabled = merged.computerUseEnabled === true
       merged.autoSessionTitle = merged.autoSessionTitle !== false
       merged.streamReveal = merged.streamReveal !== false
+      merged.scratchDir = typeof merged.scratchDir === "string" ? merged.scratchDir : ""
       return merged
     }
   } catch {

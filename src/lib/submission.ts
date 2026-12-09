@@ -28,6 +28,21 @@ export function eventInputIds(event: unknown): string[] | undefined {
   return origin && origin !== "human" ? [] : undefined
 }
 
+/** One user turn can span the dispatch result and a later task-notification result. */
+export function subagentResultInputIds(
+  deferred: Set<string>, event: unknown, written: readonly { attemptId: string }[], intermediate: boolean
+): string[] | undefined {
+  const reported = eventInputIds(event)
+  if (intermediate) {
+    const confirmed = reported === undefined ? written.slice(0, 1) : written.filter((task) => reported.includes(task.attemptId))
+    for (const task of confirmed) deferred.add(task.attemptId)
+  }
+  if (!deferred.size) return reported
+  const ids = [...new Set([...deferred, ...(reported ?? [])])]
+  if (!intermediate) deferred.clear()
+  return ids
+}
+
 /** Batched task notifications emit empty receipts before their shared reply's result. */
 export function isBackgroundBatchReceipt(event: unknown): boolean {
   if (!event || typeof event !== "object") return false

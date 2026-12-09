@@ -33,13 +33,17 @@ function isQueuedTaskNotification(event: Record<string, unknown>): boolean {
     && (event.attachment as { commandMode?: unknown }).commandMode === "task-notification"
 }
 
-export function eventUserText(event: Record<string, unknown>): string {
+export function eventUserTextBlocks(event: Record<string, unknown>): string[] {
   const message = event.message as { content?: unknown } | undefined
   const content = message?.content ?? event.content ?? queuedCommandPrompt(event)
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
+  if (typeof content === "string") return [content]
+  if (!Array.isArray(content)) return []
   return content.filter((block) => block?.type === "text" && typeof block.text === "string")
-    .map((block) => block.text).join("\n")
+    .map((block) => block.text)
+}
+
+export function eventUserText(event: Record<string, unknown>): string {
+  return eventUserTextBlocks(event).join("\n")
 }
 
 export function originKind(event: Record<string, unknown>): string {

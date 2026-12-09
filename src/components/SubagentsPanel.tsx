@@ -20,7 +20,6 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Input } from "@/components/ui/input"
 import { toast } from "sonner"
 import { MessageStream } from "@/components/MessageStream"
-import { AssistantMarkdown } from "@/components/AssistantMarkdown"
 import { readSubagentTranscriptChunk } from "@/lib/ipc"
 import { init as reducerInit, reduce } from "@/lib/reducer"
 import {
@@ -221,9 +220,9 @@ function AgentSection({
   )
 }
 
-function removeAssignmentPrompt(entries: ReturnType<typeof reducerInit>["entries"]) {
+export function subagentTranscriptEntries(entries: UIEntry[], agent: SubagentTask): UIEntry[] {
   let removed = false
-  return entries.filter((entry) => {
+  const visible = entries.filter((entry) => {
     if (
       !removed &&
       entry.kind === "message" &&
@@ -235,9 +234,17 @@ function removeAssignmentPrompt(entries: ReturnType<typeof reducerInit>["entries
     }
     return true
   })
+  const result = agent.result?.trim()
+  if (result && result !== subagentResponseText(visible)) {
+    visible.push({
+      kind: "message", role: "assistant", id: `task-result-${agent.id}`, streaming: false,
+      blocks: [{ type: "text", text: result }], ts: agent.endedAt ?? agent.updatedAt
+    })
+  }
+  return visible
 }
 
-export function subagentResponseText(entries: UIEntry[], fallback?: string): string {
+export function subagentResponseText(entries: UIEntry[]): string {
   const messages = entries.filter((entry) => entry.kind === "message" && entry.role === "assistant")
   for (let index = messages.length - 1; index >= 0; index--) {
     const entry = messages[index]
@@ -245,7 +252,7 @@ export function subagentResponseText(entries: UIEntry[], fallback?: string): str
     const text = entry.blocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n\n").trim()
     if (text) return text
   }
-  return fallback ?? ""
+  return ""
 }
 
 export function searchSubagentEntries(entries: UIEntry[], query: string): UIEntry[] {
@@ -295,47 +302,36 @@ function SubagentTranscript({
       return
     }
     let cancelled = false
-    let inFlight = false
+    let timer: number | undefined
 
     const load = async () => {
-      if (inFlight) return
-      inFlight = true
       try {
-        let iterations = 0
-        let more = false
-        do {
-          const chunk = await readSubagentTranscriptChunk({
-            cwd,
-            sessionId,
-            agentId: agent.id,
-            offset: offsetRef.current
-          })
-          if (cancelled) return
-          setAvailable(chunk.available)
-          setError(null)
-          offsetRef.current = chunk.nextOffset
-          if (chunk.events.length > 0 || chunk.reset) {
-            setEvents((current) =>
-              chunk.reset ? chunk.events : mergeSubagentTranscriptEvents(current, chunk.events)
-            )
-          }
-          more = chunk.truncated
-          iterations += 1
-        } while (more && iterations < 32)
+        const chunk = await readSubagentTranscriptChunk({ cwd, sessionId, agentId: agent.id, offset: offsetRef.current })
+        if (cancelled) return
+        setAvailable(chunk.available)
+        setError(null)
+        offsetRef.current = chunk.nextOffset
+        if (chunk.events.length || chunk.reset) {
+          setEvents((current) => chunk.reset ? chunk.events : mergeSubagentTranscriptEvents(current, chunk.events))
+        }
+        if (chunk.truncated) {
+          timer = window.setTimeout(load, 0)
+          return
+        }
       } catch (reason) {
-        if (!cancelled) setError(String(reason))
-      } finally {
-        if (!cancelled) setLoading(false)
-        inFlight = false
+        if (cancelled) return
+        setError(String(reason))
+      }
+      setLoading(false)
+      if (agent.status === "running" || agent.status === "unknown") {
+        timer = window.setTimeout(load, 1200)
       }
     }
 
     void load()
-    const interval =
-      agent.status === "running" || agent.status === "unknown" ? window.setInterval(() => void load(), 1200) : null
     return () => {
       cancelled = true
-      if (interval !== null) window.clearInterval(interval)
+      window.clearTimeout(timer)
     }
   }, [agent.id, agent.status, cwd, sessionId])
 
@@ -348,12 +344,12 @@ function SubagentTranscript({
     [events, agent.forwardedEvents, agent.id, agent.toolUseId]
   )
   const entries = useMemo(
-    () => removeAssignmentPrompt(transcriptState.entries),
-    [transcriptState.entries]
+    () => subagentTranscriptEntries(transcriptState.entries, agent),
+    [transcriptState.entries, agent]
   )
   const nestedRunning = runningSubagentCount(transcriptState.subagents)
   const visibleEntries = useMemo(() => searchSubagentEntries(entries, query), [entries, query])
-  const responseText = subagentResponseText(entries, agent.result)
+  const responseText = subagentResponseText(entries)
 
   const toolbar = (
     <div className="flex items-center gap-2 border-b px-4 py-2">
@@ -395,17 +391,6 @@ function SubagentTranscript({
           onNavigationSettled={(id, found) => { if (!found) toast.warning("对应调用已不在可读取的父任务记录中"); onNavigationSettled?.(id) }}
         />}
       </>
-    )
-  }
-
-  if (agent.result) {
-    return (
-      <>{toolbar}<ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto max-w-3xl px-6 py-6">
-          {!query.trim() || agent.result.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
-            ? <AssistantMarkdown text={agent.result} cwd={cwd} /> : <p className="text-sm text-muted-foreground">没有匹配的记录</p>}
-        </div>
-      </ScrollArea></>
     )
   }
 
@@ -488,6 +473,9 @@ export function SubagentsPanel({
                   </DialogPrimitive.Title>
                   <div className="mt-0.5 flex items-center gap-2 text-[12px] text-muted-foreground">
                     <AgentStatus status={selectedAgent.status} />
+                    {selectedAgent.notificationDeliveredAt !== undefined
+                      ? <span className="shrink-0">通知已送达</span>
+                      : selectedAgent.notificationQueuedAt !== undefined && <span className="shrink-0">通知已排队</span>}
                     {selectedAgent.summary && (
                       <span className="truncate">{selectedAgent.summary}</span>
                     )}

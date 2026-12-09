@@ -1,5 +1,5 @@
 import type { ClaudeEvent } from "@/types/events"
-import { isTaskNotificationEvent, queuedCommandPrompt } from "./messageOrigin"
+import { eventUserTextBlocks, isTaskNotificationEvent } from "./messageOrigin"
 import { isBackgroundBatchReceipt } from "./submission"
 
 export type SubagentStatus = "running" | "completed" | "failed" | "cancelled" | "unknown"
@@ -99,26 +99,6 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined
 }
 
-function eventText(event: ClaudeEvent): string {
-  const obj = event as Record<string, unknown>
-  if (typeof obj.content === "string") return obj.content
-  const queued = queuedCommandPrompt(obj)
-  if (queued !== undefined) return queued
-  const message = recordOf(obj.message)
-  const content = message?.content
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((block) => {
-      const item = recordOf(block)
-      return item?.type === "text" && typeof item.text === "string"
-        ? item.text
-        : ""
-    })
-    .filter(Boolean)
-    .join("\n")
-}
-
 function decodeXmlText(value: string): string {
   return value
     .replace(/&lt;/g, "<")
@@ -149,9 +129,7 @@ function normalizeStatus(value: unknown): SubagentStatus | undefined {
   return "unknown"
 }
 
-function parseTaskNotification(event: ClaudeEvent): TaskNotification | null {
-  const text = eventText(event)
-  if (!/<task-notification>/i.test(text)) return null
+function parseTaskNotification(text: string): TaskNotification | null {
   const taskId = xmlTag(text, "task-id")
   if (!taskId) return null
   const result = xmlTag(text, "result")
@@ -160,7 +138,7 @@ function parseTaskNotification(event: ClaudeEvent): TaskNotification | null {
     taskId,
     toolUseId: xmlTag(text, "tool-use-id"),
     outputFile: xmlTag(text, "output-file"),
-    status: normalizeStatus(rawStatus) ?? "unknown",
+    status: normalizeStatus(rawStatus),
     rawStatus,
     summary: xmlTag(text, "summary"),
     result:
@@ -400,11 +378,11 @@ function backgroundMembershipTransition(current: SubagentRegistry, event: Claude
   agents = agents.map((agent) => agent.isBackgrounded === true && agent.status === "running" && !live.has(agent.id)
     ? { ...agent, status: "unknown" as const, rawStatus: "background_terminal_unconfirmed", updatedAt: ts }
     : agent)
-  // A queued notification still needs delivery to the main turn; absence from
-  // the live set proves the task ended, but cannot prove its summary was consumed.
+  // The CLI removes a completed child before the main reply to its notification.
+  // Keep the turn active across that gap even when stdout omits the queue event.
   const activeAgentIds = agents.filter((agent) => live.has(agent.id) && agent.status !== "unknown"
-    || current.activeAgentIds.includes(agent.id) && agent.status !== "unknown"
-      && agent.notificationQueuedAt !== undefined && agent.notificationDeliveredAt === undefined).map((agent) => agent.id)
+    || current.activeAgentIds.includes(agent.id) && agent.endedAt !== undefined
+      && agent.notificationDeliveredAt === undefined).map((agent) => agent.id)
   return { registry: { ...current, agents, activeAgentIds, backgroundTaskIds,
     cycleActive: current.cycleActive || activeAgentIds.length > 0 }, changed: true, resultDisposition: "none" }
 }
@@ -557,20 +535,23 @@ export function reduceSubagentRegistry(
     }, previous)
   }
 
-  const notification = isTaskNotificationEvent(obj, current.agents.map((agent) => agent.id),
-    current.agents.flatMap((agent) => agent.toolUseId ? [agent.toolUseId] : []))
-    ? parseTaskNotification(event) : null
-  if (notification) {
-    const index = current.agents.findIndex((agent) => agent.id === notification.taskId)
-    if (index >= 0) {
-      const previous = current.agents[index]
-      // A mid-turn delivery is a queued_command attachment carrying its own origin.
-      const origin = recordOf(obj.origin) ?? recordOf(recordOf(obj.attachment)?.origin)
-      if (runIsLate(previous, stringValue(origin?.runId))) {
-        return { registry: current, changed: false, resultDisposition: "none" }
-      }
-      const delivered = type === "user" || type === "attachment"
-      const queued = type === "queue-operation" && obj.operation === "enqueue"
+  const delivered = type === "user" || type === "attachment"
+  const queued = type === "queue-operation" && obj.operation === "enqueue"
+  if ((delivered || queued) && isTaskNotificationEvent(obj, current.agents.flatMap((agent) => [agent.id, ...(agent.aliases ?? [])]),
+    current.agents.flatMap((agent) => agent.toolUseId ? [agent.toolUseId] : []))) {
+    const origin = recordOf(obj.origin) ?? recordOf(recordOf(obj.attachment)?.origin)
+    const runId = stringValue(origin?.runId)
+    const notices = eventUserTextBlocks(obj).flatMap((block) =>
+      Array.from(block.matchAll(/\s*<task-notification>[\s\S]*?<\/task-notification>/giy), ([text]) => text))
+    // A batch has one origin. Its run ID is not an ordering key for the other tasks.
+    const batchedRun = notices.length > 1 && !!runId && current.agents.some((agent) => agent.runId === runId)
+    let transition = forwarded
+    for (const text of notices) {
+      const notification = parseTaskNotification(text)
+      if (!notification) continue
+      const previous = current.agents.find((agent) => matchesTask(agent, notification.taskId))
+        ?? current.agents.find((agent) => !!notification.toolUseId && agent.toolUseId === notification.toolUseId)
+      if (!previous || (!batchedRun && runIsLate(previous, runId))) continue
       const status = notification.status ?? previous.status
       const endedAt = status === "running" || status === "unknown" ? undefined : (previous.endedAt ?? ts)
       const next: SubagentTask = {
@@ -590,8 +571,10 @@ export function reduceSubagentRegistry(
           ? ts
           : previous.notificationDeliveredAt
       }
-      return withTask(current, next, previous)
+      transition = withTask(current, next, previous)
+      current = transition.registry
     }
+    if (transition) return transition
   }
 
   if (type !== "result" || isForwardedSubagentEvent(event)) {
@@ -634,13 +617,25 @@ export function reduceSubagentRegistry(
     }
   }
 
+  // stream-json can omit the injected user message. The resulting main turn
+  // identifies the notification it consumed by the child's run ID.
+  const origin = recordOf(obj.origin)
+  const runId = origin?.kind === "task-notification" && obj.subtype === "success"
+    && (stringValue(obj.result) || (typeof obj.num_turns === "number" && obj.num_turns > 0))
+    ? stringValue(origin.runId) : undefined
+  const deliveredTask = runId ? current.agents.find((agent) => agent.runId === runId
+    && agent.endedAt !== undefined && agent.notificationDeliveredAt === undefined) : undefined
+  if (deliveredTask) {
+    current = withTask(current, { ...deliveredTask, notificationDeliveredAt: ts }, deliveredTask).registry
+  }
+
   if (!current.cycleActive) {
     const registry = settleUnconfirmedForegroundTasks(current)
-    return { registry, changed: registry !== current, resultDisposition: "final" }
+    return { registry, changed: !!deliveredTask || registry !== current, resultDisposition: "final" }
   }
 
   if (subagentRegistryBusy(current) && !subagentCycleReadyForFinal(current)) {
-    return { registry: current, changed: false, resultDisposition: "intermediate" }
+    return { registry: current, changed: !!deliveredTask, resultDisposition: "intermediate" }
   }
 
   return {

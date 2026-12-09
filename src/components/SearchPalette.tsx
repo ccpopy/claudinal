@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import {
   FolderOpen,
   MessageSquare,
+  MessageCircle,
   MessageSquarePlus,
   Puzzle,
   Search,
@@ -49,6 +50,7 @@ interface Props {
   onSelectSession: (project: Project, session: SessionMeta, target?: TranscriptTarget) => void
   onSelectProject: (project: Project) => void
   onNewConversation: () => void
+  onNewScratchConversation?: () => void
   onAddProject: () => void
   onOpenSettings: () => void
   onOpenPlugins: () => void
@@ -82,6 +84,7 @@ export function SearchPalette({
   onSelectSession,
   onSelectProject,
   onNewConversation,
+  onNewScratchConversation,
   onAddProject,
   onOpenSettings,
   onOpenPlugins
@@ -253,6 +256,21 @@ export function SearchPalette({
           onNewConversation()
         }
       },
+      ...(onNewScratchConversation
+        ? [
+            {
+              id: "new-scratch-conversation",
+              icon: MessageCircle,
+              label: "临时对话",
+              keywords: "临时对话 随便问 scratch quick chat 无项目",
+              shortcutHint: "Ctrl Shift N",
+              onRun: () => {
+                onOpenChange(false)
+                onNewScratchConversation()
+              }
+            }
+          ]
+        : []),
       {
         id: "add-project",
         icon: FolderOpen,
@@ -285,7 +303,7 @@ export function SearchPalette({
         }
       }
     ],
-    [onAddProject, onNewConversation, onOpenPlugins, onOpenSettings, onOpenChange]
+    [onAddProject, onNewConversation, onNewScratchConversation, onOpenPlugins, onOpenSettings, onOpenChange]
   )
 
   const actionMatches = useMemo(() => {

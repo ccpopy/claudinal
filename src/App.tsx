@@ -16,10 +16,10 @@ import { canApplyRuntimePatch, capturedRuntimeCapabilities, composerFeatureCapab
 import { compileUserInput, inputUiBlocks, validateInputSize } from "@/lib/compileUserInput"
 import { inputMetadataPatch, restoreInputMetadata, restoreTranscriptInputOrigins } from "@/lib/inputMetadata"
 import { isAuthoredUserMessage, isTaskNotificationEvent, markAuthoredEvent } from "@/lib/messageOrigin"
-import { routeCommand } from "@/lib/commandRegistry"
+import { parseCommand, routeCommand } from "@/lib/commandRegistry"
 import { saveOutbox, removeOutbox, updateOutboxState } from "@/lib/outbox"
 import { InputRecovery } from "@/components/InputRecovery"
-import { GUIDE_READ_UNCONFIRMED, eventInputIds, guideResultOutcome, isBackgroundBatchReceipt, type SubmitOutcome } from "@/lib/submission"
+import { GUIDE_READ_UNCONFIRMED, eventInputIds, guideResultOutcome, isBackgroundBatchReceipt, subagentResultInputIds, type SubmitOutcome } from "@/lib/submission"
 import {
   useEffect,
   lazy,
@@ -72,6 +72,8 @@ import {
   deleteSessionJsonl,
   collabListSwarms,
   onCollabEvent,
+  createDir,
+  scratchDefaultDir,
   type CollabEvent,
   type PermissionRequestPayload,
   type SessionMeta,
@@ -132,9 +134,8 @@ import {
   enabledProviderList,
   loadCollabSettings,
   providerPathEnv,
-  resolveEffectiveCollabPolicy,
-  toCollabRuntimeSettings,
-  type SessionPermissionMode
+  type CollaborationMode,
+  toCollabRuntimeSettings
 } from "@/lib/collabSettings"
 import { getProjectEnv, loadProjectEnvStore } from "@/lib/projectEnv"
 import { saveMcpStatusCache } from "@/lib/mcp"
@@ -185,6 +186,8 @@ import {
   type SubagentRegistry
 } from "@/lib/subagents"
 import {
+  addProject,
+  isScratchProject,
   listProjects,
   removeProject as removeProjectStore,
   type Project
@@ -365,10 +368,12 @@ type RetryInput = {
   cliBlocks: Array<Record<string, unknown>>
   skillInvocation?: SkillInvocation | null
   ts: number
+  collaborationMode?: CollaborationMode
 }
 /** A receipt locates durable input; attachment base64 is not retained here. */
 type SentInput = { localId: string; attemptId: string; cwd: string; conversationKey: string; sessionId: string | null; ts: number }
 type SendOptions = {
+  collaborationMode?: CollaborationMode
   mode?: QueuedInputMode
   localId?: string
   cliBlocks?: Array<Record<string, unknown>>
@@ -408,7 +413,7 @@ type ConversationOwner = {
   profileRevision: string
   fork: { sourceId: string; resumeAt: string } | null
 }
-type InputContext = { providerId: string; allowOriginalConfiguration?: boolean; approvedCommand?: string; authorizationRevision: string; composerPrefs: ComposerPrefs; sessionComposer: ComposerPrefs | null; permissionMode: AppSettings["defaultPermissionMode"]; owner: ConversationOwner; options: SendOptions; collaborationMode: boolean; computerUseEnabled: boolean; cliBlocks?: Array<Record<string, unknown>> }
+type InputContext = { providerId: string; allowOriginalConfiguration?: boolean; approvedCommand?: string; authorizationRevision: string; composerPrefs: ComposerPrefs; sessionComposer: ComposerPrefs | null; permissionMode: AppSettings["defaultPermissionMode"]; owner: ConversationOwner; options: SendOptions; collaborationMode: CollaborationMode; computerUseEnabled: boolean; cliBlocks?: Array<Record<string, unknown>> }
 
 type RunningSession = {
   commandScope: SlashCommandScope
@@ -441,6 +446,7 @@ type RunningSession = {
   state: ReducerState
   /** 当前前台 turn 已发出、尚未收到该 turn 的 result。 */
   activeInputId: string | null
+  deferredResultIds: Set<string>
   sendingQueued: boolean
   turnActive: boolean
   /** 主会话观察到的 Claude 异步 Agent 生命周期。 */
@@ -521,32 +527,11 @@ async function sendCliInput(
 const COLLAB_PREFIX_TAG = "[Claudinal 协同模式]"
 const COLLAB_PROMPT_SEPARATOR = "\n\n用户需求：\n"
 
-function buildCollaborationPrompt(
-  text: string,
-  cfg: ReturnType<typeof loadCollabSettings>,
-  permissionMode?: SessionPermissionMode | null
-) {
-  const enabledProviders = enabledProviderList(cfg)
-  const effective = resolveEffectiveCollabPolicy(cfg, permissionMode)
-  const workspaceLabel =
-    cfg.defaultWorkspaceMode === "worktree"
-      ? "独立 Git Worktree（验收后合入当前分支）"
-      : "共享目录（目录不重叠时并行，可能重叠再改用 worktree）"
-  const permissionLine = effective.fullAccess
-    ? "当前会话为全部权限：可直接委派写代码任务（writeAllowed=true），助手自动继承完整修改权限，勿把编码任务限制为只读。"
-    : ["auto_allow", "accept_edits"].includes(effective.permissionPolicy)
-      ? "当前会话允许自动编辑：编码任务可设 writeAllowed=true，助手可直接修改分配范围内的文件。"
-      : effective.writeAllowed
-        ? "当前会话允许修改代码（敏感操作将询问用户）：编码任务可设 writeAllowed=true，并写清 allowedPaths。"
-        : "当前为只读模式（writeAllowed=false）：所有助手仅做阅读、分析与方案评审。"
-  // 包装尽量短，避免污染 AI title 和侧栏会话标题；完整流程（派发→静默等待→独立验收→打回→合并）
-  // 由 swarm_status 的 workflowHint 返回，这里只保留判断与配置，避免两处说法不一致。
-  const header = [
-    `${COLLAB_PREFIX_TAG} 你是统筹者与独立审核者，可用 claudinal_collab MCP 工具组织多 Agent 协同。纯分析、小改动或单一模块的任务请直接处理，不必建蜂群；能拆成多个文件边界互不重叠的模块时，先调用 swarm_status 获取可用助手与完整协同流程，再按流程派发、验收。`,
-    `权限：${permissionLine}`,
-    `配置：已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}（默认 ${cfg.defaultProvider}）；工作区 ${workspaceLabel}；最大并发 ${cfg.maxWorkers}；最多打回 ${cfg.maxChallengeRounds} 轮。`
-  ].join("\n")
-  return `${header}${COLLAB_PROMPT_SEPARATOR}${text}`
+function buildCollaborationPrompt(text: string, explicitSwarm: boolean) {
+  const dispatch = explicitSwarm
+    ? "本轮用户指定蜂群。先调用 swarm_status，再按流程建立蜂群并派发至少一个助手，等待并汇总结果。"
+    : "简单问答可直接回答。其他任务先调用 swarm_status。只做调度时把规划与执行交给默认助手，普通模式下可自行处理单一模块的小任务。"
+  return `${COLLAB_PREFIX_TAG} ${dispatch} 遵循 swarm_status 返回的本会话权限、可用助手和 workflowHint。同一任务追问优先复用原助手；相关任务用精炼结论和证据引用交接，避免重复读同一批文件。${COLLAB_PROMPT_SEPARATOR}${text}`
 }
 
 function sameCollabWorkspace(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -868,7 +853,7 @@ export default function App() {
   }, [])
   useEffect(() => () => { inputDecisionRef.current?.(false) }, [])
   const [planMode, setPlanMode] = useState(false)
-  const [collaborationMode, setCollaborationMode] = useState(false)
+  const [collaborationMode, setCollaborationMode] = useState<CollaborationMode>(false)
   const [sessionPermissionMode, setSessionPermissionMode] =
     useState<AppSettings["defaultPermissionMode"]>("default")
   const [composerPrefs, setComposerPrefs] = useState<ComposerPrefs>({
@@ -2175,6 +2160,7 @@ export default function App() {
         selectedSessionMeta: resumeSessionId ? owner.selectedSessionMeta : null,
         state: runState,
         activeInputId: null,
+        deferredResultIds: new Set(),
         midTurnInput: false,
         sendingQueued: false,
         turnActive: false,
@@ -2368,22 +2354,23 @@ export default function App() {
         }
         if (t === "result") {
           // Set the file boundary synchronously before exposing an idle turn.
-          const resultIds = eventInputIds(event)
+          const intermediate = subagentTransition.resultDisposition === "intermediate"
           const written = [...coordinatorRef.current.tasks.values()].filter((task) => task.conversationKey === owner.key
             && isAwaitingDefinitiveResult(task))
-          const guideOutcome = guideResultOutcome(event as Record<string, unknown>, written.filter((task) => task.mode === "guide" && task.runState === "running")
+          const resultIds = subagentResultInputIds(run.deferredResultIds, event, written, intermediate)
+          const guideOutcome = guideResultOutcome(event as Record<string, unknown>, written.filter((task) => task.mode === "guide" && task.runState === "running" && !resultIds?.includes(task.attemptId))
             .map((task) => ({ id: task.messageId, attemptId: task.attemptId, received: task.deliveryState === "acknowledged" })))
           const continuingGuide = guideOutcome.continued.length > 0
           const crossedGuide = crossesWrittenInputBoundary(written, resultIds)
           coordinatorRef.current.unconfirmed(owner.key, guideOutcome.unconfirmed, GUIDE_READ_UNCONFIRMED)
-          if (crossedGuide && !continuingGuide) run.reviewUnreliableReason = resultIds?.length === 0
+          if (!intermediate && crossedGuide && !continuingGuide) run.reviewUnreliableReason = resultIds?.length === 0
             ? "CLI 结果输入关联无效，本轮文件边界无法可靠归属"
             : "仍有已写入引导或输入未被本次结果确认，文件边界无法单独归属本轮"
-          const reviewBoundary = subagentTransition.resultDisposition === "intermediate" || continuingGuide ? undefined
+          const reviewBoundary = intermediate || continuingGuide ? undefined
             : run.reviewUnreliableReason ? run.reviewLifecycle?.rejectBoundary(run.reviewUnreliableReason) : finishRunReview(run)
           const activeAttemptId = run.activeInputId ? coordinatorRef.current.tasks.get(run.activeInputId)?.attemptId : undefined
           const completedAttemptId = activeAttemptId && (!resultIds || resultIds.includes(activeAttemptId)) ? activeAttemptId : resultIds?.[0]
-          if (completedAttemptId === activeAttemptId) run.activeInputId = null
+          if (!intermediate && completedAttemptId === activeAttemptId) run.activeInputId = null
           // 软中断在此收尾：result 到达即回合已终止，清掉 interrupting 态与强杀兜底定时器
           clearInterruptState(run)
           // 把网络相关的失败 result 也走一遍 toast；主要看 result/error 文本。
@@ -2407,7 +2394,7 @@ export default function App() {
             run.jsonlSessionId
           // 回合结束：上游状态条不再有意义（成功则已 recovered，失败则 result 错误已落地）
           run.upstreamStatus = null
-          run.phase = { kind: subagentTransition.resultDisposition === "intermediate" ? "background" : "completed", since: Date.now() }
+          run.phase = { kind: intermediate ? "background" : "completed", since: Date.now() }
           setRunningSessionTurnActive(run, false)
           setRunningTick((tick) => tick + 1)
           recordResultUsage(
@@ -2416,7 +2403,7 @@ export default function App() {
               modelUsage?: Record<string, never>
             }
           )
-          if (subagentTransition.resultDisposition === "intermediate") {
+          if (intermediate) {
             // 前台 turn 已结束，但异步 Agent 尚未全部完成并被主会话汇总。
             // reducer 不插入“完成”卡；整体 streaming 由 subagent cycle 保持。
             setSidebarRefreshKey((k) => k + 1)
@@ -2424,7 +2411,7 @@ export default function App() {
           }
           run.compacting = false
           if (completedAttemptId && resultSessionId) run.suggestionTracker.completeTurn(completedAttemptId, resultSessionId, !isError && !interrupted)
-          coordinatorRef.current.complete(owner.key, isError || interrupted, eventInputIds(event), () => reviewBoundary ?? Promise.resolve())
+          coordinatorRef.current.complete(owner.key, isError || interrupted, resultIds, () => reviewBoundary ?? Promise.resolve())
           if (!interrupted && !isError && resultSessionId) maybeGenerateSessionTitle(run, resultSessionId)
           // A guide sent at the boundary may already be waiting in the CLI for
           // the next turn. Keep it active; this result must not settle that input.
@@ -2806,9 +2793,9 @@ export default function App() {
           toast.info("命令将原样交给 CLI", { description: "当前会话尚未列出该命令；部分 CLI 版本可能按普通模型请求处理并产生用量。" })
         }
         if (task.context.collaborationMode) {
-          const cfg = loadCollabSettings()
-          if (!cfg.enabled) throw new Error("请先启用协同配置后重试")
-          text = buildCollaborationPrompt(text, cfg, task.context.permissionMode)
+          if (!loadCollabSettings().enabled) throw new Error("请先启用协同配置后重试")
+          if (route === "swarm") text = parseCommand(text)!.arguments
+          text = buildCollaborationPrompt(text, task.context.collaborationMode === "swarm")
         }
       }
       const trust = await claudeWorkspaceTrustInfo(owner.project.cwd)
@@ -2908,14 +2895,37 @@ export default function App() {
     }
   }
 
+  const canUseCollaboration = useCallback(() => {
+    if (!loadCollabSettings().enabled) {
+      setSettingsSection("collaboration")
+      setShowSettings(true)
+      toast.info("请先在设置中启用协同；启用后对新会话生效")
+      return false
+    }
+    if ((activeRuntimeIdRef.current ?? sessionIdRef.current) && !collabMcpEnabledRef.current) {
+      toast.warning("当前 Claude 会话未加载协同 MCP；请新建会话后再使用协同")
+      return false
+    }
+    return true
+  }, [])
+
   const send = useCallback((text: string, images: ImagePayload[], documents: DocumentPayload[], options: SendOptions = {}): SubmitOutcome => {
     if (!project) return { kind: "rejected", reason: "请先选择项目" }
     if (!text.trim() && !images.length && !documents.length && !options.payload?.prepare) return { kind: "rejected", reason: "输入为空" }
     const command = text.trim()
+    const slash = options.bypassPreprocess ? null : parseCommand(text)
+    if (slash?.name === "swarm") {
+      if (!canUseCollaboration()) return { kind: "cancelled" }
+      if (!slash.arguments && !images.length && !documents.length && !options.payload?.prepare) {
+        setCollaborationMode("swarm")
+        return { kind: "local_action" }
+      }
+    }
     if (!options.bypassPreprocess && ["/clear", "/reset", "/permissions"].includes(command)) {
       if (images.length || documents.length || options.payload?.prepare) { toast.info("本地命令不能携带附件"); return { kind: "cancelled" } }
       if (command === "/permissions") { setSettingsSection("config"); setShowSettings(true) }
       else {
+        setCollaborationMode(false)
         coordinatorRef.current.stop(viewOwnerRef.current.key)
         const oldRuntime = activeRuntimeIdRef.current
         if (oldRuntime) void closeRunningSession(oldRuntime, { preserveConversationState: true })
@@ -2948,9 +2958,12 @@ export default function App() {
       const run = owner.runtimeId ? runningSessionsRef.current.get(owner.runtimeId) : undefined
       if (run?.streaming && (!run.midTurnInput || run.interrupting)) { toast.info("当前会话暂不能引导，请使用排队发送"); return { kind: "rejected", reason: "引导不可用" } }
     }
-    return coordinatorRef.current.submit({ conversationKey: key, mode: options.mode, context: { providerId: loadThirdPartyApiStore().activeProviderId, owner, options: { ...options }, collaborationMode, computerUseEnabled: computerUse.isEnabled(), authorizationRevision: currentAuthorizationRevision(), composerPrefs: cloneComposerPrefs(composerPrefs), sessionComposer, permissionMode: planMode ? "plan" : sessionPermissionMode }, payload: options.payload ?? { text, images, documents },
+    const requestedMode = slash?.name === "swarm" ? "swarm" : options.collaborationMode ?? (!options.bypassPreprocess && collaborationMode)
+    const outcome = coordinatorRef.current.submit({ conversationKey: key, mode: options.mode, context: { providerId: loadThirdPartyApiStore().activeProviderId, owner, options: { ...options }, collaborationMode: requestedMode, computerUseEnabled: computerUse.isEnabled(), authorizationRevision: currentAuthorizationRevision(), composerPrefs: cloneComposerPrefs(composerPrefs), sessionComposer, permissionMode: planMode ? "plan" : sessionPermissionMode }, payload: options.payload ?? { text, images, documents },
       profileRevision: currentApiLaunchProfileKey(), sourceDraftRevision: options.sourceDraftRevision ?? 0, draftKey: options.draftKey })
-  }, [project, selectedSessionMeta, reviewDiffs, composerPrefs, sessionComposer, planMode, sessionPermissionMode, collaborationMode, applyDefaultPermissionModeState, closeRunningSession])
+    if (outcome.kind === "registered_in_ui") setCollaborationMode(false)
+    return outcome
+  }, [project, selectedSessionMeta, reviewDiffs, composerPrefs, sessionComposer, planMode, sessionPermissionMode, collaborationMode, canUseCollaboration, applyDefaultPermissionModeState, closeRunningSession])
 
   const hasLaterExecution = (task: SubmittedInput<InputContext>) => {
     if (task.timings.writeStarted === undefined) return false
@@ -3077,7 +3090,9 @@ export default function App() {
         dispatch({ kind: "replace_state", state: next })
         setReviewDiffs([])
       }
-      const outcome = await send(item.text, item.images, item.documents, { bypassPreprocess: true, cliBlocks: item.cliBlocks })
+      const outcome = await send(item.text, item.images, item.documents, item.collaborationMode
+        ? { collaborationMode: item.collaborationMode }
+        : { bypassPreprocess: true, cliBlocks: item.cliBlocks })
       if (outcome.kind !== "registered_in_ui") {
         pendingForkRef.current = null
         if (!activeRuntimeIdRef.current) {
@@ -3220,24 +3235,8 @@ export default function App() {
   )
 
   const handleCollaborationModeChange = useCallback((enabled: boolean) => {
-    if (!enabled) {
-      setCollaborationMode(false)
-      return
-    }
-    const cfg = loadCollabSettings()
-    if (!cfg.enabled) {
-      setSettingsSection("collaboration")
-      setShowSettings(true)
-      toast.info("请先在设置中启用协同；启用后对新会话生效")
-      return
-    }
-    const activeSessionId = activeRuntimeIdRef.current ?? sessionIdRef.current
-    if (activeSessionId && !collabMcpEnabledRef.current) {
-      toast.warning("当前 Claude 会话未加载协同 MCP；请新建会话后再使用协同")
-      return
-    }
-    setCollaborationMode(true)
-  }, [])
+    if (!enabled || canUseCollaboration()) setCollaborationMode(enabled)
+  }, [canUseCollaboration])
 
   const switchProject = useCallback(
     async (next: Project) => {
@@ -3250,6 +3249,7 @@ export default function App() {
       setReviewDiffs([])
       setProject(next)
       setSelectedSessionId(null)
+      selectedSessionIdRef.current = null
       setSelectedSessionMeta(null)
       sessionComposerRef.current = null
       setSessionComposer(null)
@@ -3572,6 +3572,27 @@ export default function App() {
     []
   )
 
+  // 临时对话：不绑定用户项目，cwd 为设置里的临时目录（默认 <安装目录>/.claudinal/chats）。
+  const startScratchConversation = useCallback(async () => {
+    const token = switchTokenRef.current
+    returnViewRef.current = "chat"
+    settingsEntryTargetRef.current = null
+    setChatReturnTarget(null)
+    setShowSettings(false)
+    setShowPlugins(false)
+    setShowHistory(false)
+    try {
+      const dir = loadSettings().scratchDir?.trim() || (await scratchDefaultDir())
+      await createDir(dir)
+      if (switchTokenRef.current !== token) return
+      const scratch = addProject(dir, "scratch")
+      setProjects(listProjects())
+      await switchProject(scratch)
+    } catch (error) {
+      if (switchTokenRef.current === token) toast.error(`无法打开临时对话目录：${String(error)}`)
+    }
+  }, [switchProject])
+
   const newConversationFromChrome = useCallback(() => {
     returnViewRef.current = "chat"
     settingsEntryTargetRef.current = null
@@ -3597,12 +3618,13 @@ export default function App() {
       if (isEditableShortcutTarget(e.target)) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault()
-        newConversationFromChrome()
+        if (e.shiftKey) void startScratchConversation()
+        else newConversationFromChrome()
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [newConversationFromChrome])
+  }, [newConversationFromChrome, startScratchConversation])
 
   const clearProject = useCallback(async () => {
     const token = ++switchTokenRef.current
@@ -3856,10 +3878,11 @@ export default function App() {
     gitStatus?.changedFiles ?? 0,
     diffPatch?.files.length ?? 0
   )
-  const slashCommands = findSlashCommands(state, installedSkillCommands)
+  const slashCommands = mergeSlashCommands(["swarm"], findSlashCommands(state, installedSkillCommands))
   const sessionInit = [...state.entries].reverse().find((entry) => entry.kind === "system_init")
   const runtimeCommandsKnown = state.entries.some((entry) => entry.kind === "system_init")
   const commandDescriptions = Object.fromEntries(slashCommands.map((command) => {
+    if (command === "swarm") return [command, "调用蜂群协同"]
     const sources = skillPreview.filter((skill) => skill.name === command)
     const detail = sources.map((skill) => [skill.source, skill.description].filter(Boolean).join(" · ")).join(" / ")
     return [command, [runtimeCommandsKnown ? "当前 CLI 会话" : skillPreviewStale ? "缓存预览 · 读取失败" : "本地预览 · 待 CLI 确认", detail].filter(Boolean).join(" · ")]
@@ -4108,6 +4131,7 @@ export default function App() {
             onToggleSidebar={() => setSidebarVisible((v) => !v)}
             onBack={returnToChat}
             onNewConversation={newConversationFromChrome}
+            onNewScratchConversation={() => void startScratchConversation()}
             onAddProject={addProjectFromChrome}
             onOpenSettings={openSettings}
           />
@@ -4171,6 +4195,7 @@ export default function App() {
                       setShowHistory(false)
                       void newConversation()
                     }}
+                    onNewScratchConversation={() => void startScratchConversation()}
                     onOpenSettings={() => openSettings()}
                     onOpenPlugins={openPlugins}
                     onOpenHistory={openHistory}
@@ -4253,7 +4278,8 @@ export default function App() {
                   <Welcome
                     project={project}
                     onAddProject={() => setShowAdd(true)}
-                    suggestions={project ? SUGGESTIONS : undefined}
+                    onStartScratch={() => void startScratchConversation()}
+                    suggestions={project && !isScratchProject(project) ? SUGGESTIONS : undefined}
                     onPickSuggestion={(s) => {
                       setDraft(s)
                       setDraftImages([])
@@ -4382,7 +4408,7 @@ export default function App() {
                     gitStatus={gitStatus}
                     onGitStatusRefresh={refreshGitStatus}
                     onOpenPlugins={openPlugins}
-                    collaborationMode={collaborationMode}
+                    collaborationMode={!!collaborationMode}
                     onCollaborationModeChange={handleCollaborationModeChange}
                     oauthUsage={isOfficialApi() && (!activeRun || activeRun.apiProfileKey === "official") ? planUsageSnapshot.usage : null}
                     promptSuggestion={activeRun && activeRuntimeIdRef.current === activeRun.runtimeId ? activeRun.suggestionTracker.current?.text ?? null : null}

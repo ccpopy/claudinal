@@ -534,7 +534,6 @@ function ComposerEditor({
       pendingBatchesRef.current = []
       pendingAttachmentsRef.current = 0; setPendingAttachments(0)
       setText(""); setImages([]); setDocuments([]); setFileAttachments([])
-      if (collaborationMode) onCollaborationModeChange?.(false)
     } catch (error) { toast.error(`未完成发送，内容已保留：${String(error)}`) }
   }
 
