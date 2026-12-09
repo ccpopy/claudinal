@@ -45,24 +45,23 @@ export function normalizePath(p: string): string {
 }
 
 export function relPath(path: string, cwd?: string | null): string {
-  const normalized = normalizePath(path)
-  const root = cwd ? normalizePath(cwd).replace(/\/+$/, "") : ""
-  if (root && normalized.toLowerCase().startsWith(root.toLowerCase() + "/")) {
+  const posix = cwd?.startsWith("/") && !cwd.startsWith("//")
+  const normalized = posix ? path : normalizePath(path)
+  const root = cwd ? (posix ? cwd : normalizePath(cwd)).replace(/\/+$/, "") : ""
+  if (root && keyPath(normalized, cwd).startsWith(keyPath(root, cwd) + "/")) {
     return normalized.slice(root.length + 1)
   }
   return normalized
 }
 
-function keyPath(path: string): string {
+function keyPath(path: string, cwd?: string | null): string {
+  if (cwd?.startsWith("/") && !cwd.startsWith("//")) return path
   return normalizePath(path).toLowerCase()
 }
 
-/**
- * 展示路径等价判断：统一正反斜杠并忽略大小写（Windows 盘符 / 路径大小写不稳定，
- * 工具入参、git 输出与快照 rel path 可能只差大小写或分隔符）。
- */
-export function sameDisplayPath(a: string, b: string): boolean {
-  return keyPath(a) === keyPath(b)
+/** Windows 工具路径与 Git 路径可能只差大小写或分隔符；POSIX 路径按原名区分。 */
+export function sameDisplayPath(a: string, b: string, cwd?: string | null): boolean {
+  return keyPath(a, cwd) === keyPath(b, cwd)
 }
 
 /**
@@ -141,20 +140,25 @@ export function collectChanges(args: {
     const m = e as UIMessage
     if (m.role !== "user") continue
     for (const b of m.blocks) {
-      if (b.type !== "tool_result") continue
+      if (b.type !== "tool_result" || b.isError) continue
       const tur = b.toolUseResult as
         | {
             type?: string
             filePath?: string
             content?: string
+            oldString?: string
+            newString?: string
             structuredPatch?: StructuredHunk[]
           }
         | undefined
       if (!tur?.filePath) continue
       const displayPath = relPath(tur.filePath, cwd)
-      const key = keyPath(displayPath)
+      const key = keyPath(displayPath, cwd)
       const existing = map.get(key)
-      if (tur.type === "update" && tur.structuredPatch) {
+      const edit = tur.type === "update" || (
+        tur.type == null && typeof tur.oldString === "string" && typeof tur.newString === "string"
+      )
+      if (edit && Array.isArray(tur.structuredPatch) && tur.structuredPatch.length) {
         const adds = countPatchLines(tur.structuredPatch, "+")
         const dels = countPatchLines(tur.structuredPatch, "-")
         if (existing && existing.kind !== "create") {
@@ -167,7 +171,7 @@ export function collectChanges(args: {
             basename: basename(displayPath),
             kind: "update",
             source: "session",
-            hunks: tur.structuredPatch,
+            hunks: [...tur.structuredPatch],
             adds,
             dels
           })
@@ -188,19 +192,19 @@ export function collectChanges(args: {
   }
   for (const diff of snapshotDiffs ?? []) {
     for (const file of diff.files) {
-      const key = keyPath(file.path)
+      const key = keyPath(file.path, cwd)
       map.set(key, fileChangeFromWorktreeFile(file, "snapshot"))
     }
   }
   if (worktreeDiff?.isRepo) {
     for (const file of worktreeDiff.files) {
-      const key = keyPath(file.path)
+      const key = keyPath(file.path, cwd)
       map.set(key, fileChangeFromWorktreeFile(file, "git"))
     }
   }
   if (gitStatus?.isRepo) {
     for (const file of gitStatus.files) {
-      const key = keyPath(file.path)
+      const key = keyPath(file.path, cwd)
       if (map.has(key)) continue
       map.set(key, {
         path: file.path,

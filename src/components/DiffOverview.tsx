@@ -201,13 +201,13 @@ export function DiffOverview({
     // 入口路径与列表路径可能只差分隔符 / 大小写（工具入参 vs git/快照输出），
     // 用展示路径等价比较而非全等，避免 Windows 上定位失败
     const target = allChanges.findIndex((c) =>
-      sameDisplayPath(c.path, initialFilePath)
+      sameDisplayPath(c.path, initialFilePath, cwd)
     )
     if (target >= 0) {
       setFilter("all")
       setActiveIdx(target)
     }
-  }, [open, initialFilePath, allChanges])
+  }, [open, initialFilePath, allChanges, cwd])
 
   const sourceCounts = useMemo(() => {
     const counts = { session: 0, git: 0, status: 0, snapshot: 0 } as Record<

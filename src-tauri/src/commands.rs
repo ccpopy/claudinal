@@ -2718,6 +2718,13 @@ fn parse_git_status_z(raw: &str) -> Vec<GitStatusEntry> {
 }
 
 pub(crate) fn parse_git_patch(raw: &str) -> Vec<WorktreeFileDiff> {
+    parse_git_patch_with_paths(raw, std::iter::empty())
+}
+
+pub(crate) fn parse_git_patch_with_paths<'a>(
+    raw: &str,
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Vec<WorktreeFileDiff> {
     let mut files = Vec::new();
     let mut current: Option<WorktreeFileDiff> = None;
     let mut current_hunk: Option<DiffHunk> = None;
@@ -2728,7 +2735,7 @@ pub(crate) fn parse_git_patch(raw: &str) -> Vec<WorktreeFileDiff> {
             push_file(&mut files, current.take());
             let (old_path, path) = parse_diff_git_header(line);
             current = Some(WorktreeFileDiff {
-                path: path.unwrap_or_default(),
+                path: paths.next().map(str::to_owned).or(path).unwrap_or_default(),
                 old_path,
                 status: "M".into(),
                 additions: 0,
@@ -2745,6 +2752,20 @@ pub(crate) fn parse_git_patch(raw: &str) -> Vec<WorktreeFileDiff> {
             continue;
         };
 
+        if line.starts_with("@@ ") {
+            push_hunk(&mut current, &mut current_hunk);
+            current_hunk = parse_unified_hunk_header(line);
+            continue;
+        }
+        if let Some(hunk) = current_hunk.as_mut() {
+            if line.starts_with('+') {
+                file.additions += 1;
+            } else if line.starts_with('-') {
+                file.deletions += 1;
+            }
+            hunk.lines.push(line.to_string());
+            continue;
+        }
         if let Some(path) = line.strip_prefix("--- ") {
             file.old_path = parse_diff_marker_path(path);
             continue;
@@ -2776,19 +2797,6 @@ pub(crate) fn parse_git_patch(raw: &str) -> Vec<WorktreeFileDiff> {
         if line.starts_with("Binary files ") || line == "GIT binary patch" {
             file.binary = true;
             continue;
-        }
-        if line.starts_with("@@ ") {
-            push_hunk(&mut current, &mut current_hunk);
-            current_hunk = parse_unified_hunk_header(line);
-            continue;
-        }
-        if let Some(hunk) = current_hunk.as_mut() {
-            if line.starts_with('+') {
-                file.additions += 1;
-            } else if line.starts_with('-') {
-                file.deletions += 1;
-            }
-            hunk.lines.push(line.to_string());
         }
     }
 

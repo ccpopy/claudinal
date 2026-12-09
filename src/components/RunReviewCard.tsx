@@ -205,7 +205,9 @@ export function RunReviewCard({
           <ChevronRight
             className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")}
           />
-          <span className="font-medium">本轮 {files.length} 个文件已更改</span>
+          <span className="font-medium">
+            {review.diff.reviewState === "partial" ? "本轮已确认" : "本轮"} {files.length} 个文件已更改
+          </span>
           <span className="font-mono text-connected">+{additions}</span>
           <span className="font-mono text-destructive">-{deletions}</span>
           {review.diff.patchError ? (

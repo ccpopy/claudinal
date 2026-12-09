@@ -126,6 +126,10 @@ pub(crate) struct ReviewSnapshotChange {
 struct Capture {
     cwd: String,
     files: Vec<ReviewSnapshotFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    git_before: Vec<ReviewSnapshotFile>,
     excluded: HashSet<String>,
     missing: HashSet<String>,
     enumeration_complete: bool,
@@ -140,6 +144,8 @@ impl Capture {
         Self {
             cwd,
             files: Vec::new(),
+            git_head: None,
+            git_before: Vec::new(),
             excluded: HashSet::new(),
             missing: HashSet::new(),
             enumeration_complete: true,
@@ -411,17 +417,33 @@ fn capture_start(cwd: &str, dir: &Path, control: &Control) -> Result<Capture> {
     };
     std::fs::create_dir(dir.join("files"))?;
     let mut capture = Capture::new(cwd.into());
-    let paths = candidates(root, control, &mut capture);
+    // A commit provides the baseline for every clean tracked file. Only existing
+    // worktree edits and untracked files need a private copy before sending.
+    let paths = if let Some((head, paths)) = git_baseline(root, control, &mut capture) {
+        capture.git_head = Some(head);
+        paths
+    } else {
+        candidates(root, control, &mut capture)
+    };
+    let git_baseline = capture.git_head.is_some();
     for path in paths {
         if let Err(reason) = control.check() {
             capture.partial(reason);
             capture.enumeration_complete = false;
             break;
         }
-        capture_file(root, &path, dir, "start", control, &mut capture, false);
+        capture_file(
+            root,
+            &path,
+            dir,
+            "start",
+            control,
+            &mut capture,
+            git_baseline,
+        );
     }
     capture.timings.total_ms = control.elapsed_ms();
-    if capture.state == ReviewState::Partial && capture.files.is_empty() {
+    if capture.state == ReviewState::Partial && capture.files.is_empty() && !git_baseline {
         capture.state = ReviewState::Unavailable;
     }
     // Deadline exhaustion preserves only bytes captured within budget. Cancellation
@@ -534,7 +556,15 @@ fn capture_end(dir: &Path, control: &Control) -> Result<Capture> {
             true,
         );
     }
-    if baseline.enumeration_complete && control.check().is_ok() {
+    if let Some(head) = &baseline.git_head {
+        if baseline.enumeration_complete {
+            if let Err(reason) =
+                freeze_git(root, head, dir, &baseline, &known, control, &mut capture)
+            {
+                capture.partial(reason);
+            }
+        }
+    } else if baseline.enumeration_complete && control.check().is_ok() {
         for path in candidates(root, control, &mut capture) {
             let rel = relative(root, &path)?;
             if known.contains(&rel) || baseline.excluded.contains(&rel) {
@@ -557,6 +587,7 @@ fn capture_end(dir: &Path, control: &Control) -> Result<Capture> {
     if capture.state == ReviewState::Partial
         && capture.files.is_empty()
         && capture.missing.is_empty()
+        && !dir.join("git.patch").is_file()
     {
         capture.state = ReviewState::Unavailable;
     }
@@ -573,7 +604,14 @@ fn capture_end(dir: &Path, control: &Control) -> Result<Capture> {
 fn read_capture(path: &Path) -> Result<Capture> {
     let bytes = bounded_read(path, 4 * 1024 * 1024, None)?;
     let capture: Capture = serde_json::from_slice(&bytes)?;
-    for file in &capture.files {
+    if capture
+        .git_head
+        .as_deref()
+        .is_some_and(|head| !valid_git_oid(head))
+    {
+        return Err(Error::Other("invalid review Git revision".into()));
+    }
+    for file in capture.files.iter().chain(&capture.git_before) {
         if !safe_relative(Path::new(&file.path))
             || file
                 .baseline_path
@@ -668,17 +706,21 @@ fn finish_frozen(dir: &Path, control: &Control) -> Result<ReviewSnapshotFinish> 
             },
         );
     }
+    let git_files = frozen_git_files(dir, &baseline, &endpoint, control)?;
     let before = baseline
         .files
         .into_iter()
+        .chain(endpoint.git_before)
         .filter(|file| current.contains_key(&file.path) || endpoint.missing.contains(&file.path))
         .collect();
     let changes = classify_review_snapshot_changes(before, current);
     let crate::commands::ReviewDiffFiles {
-        files,
+        mut files,
         patch_error,
         patch_notice,
     } = review_snapshot_changes_to_diff(dir, &changes, control);
+    files.extend(git_files);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     if control.cancelled.load(Ordering::Acquire) {
         return Err(Error::Other("审查计算已取消，结果已丢弃".into()));
     }
@@ -750,6 +792,31 @@ fn skip(name: &str) -> bool {
         ".git" | "node_modules" | "dist" | "target" | ".cache" | ".next" | "coverage" | "release"
     )
 }
+
+fn valid_git_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn review_git(
+    root: &Path,
+    args: &[&str],
+    control: &Control,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(root).args(args);
+    let (code, bytes, truncated) = command_output(&mut cmd, control, limit)?;
+    if truncated {
+        Err("Git 审查达到时间或字节预算".into())
+    } else if code != 0 {
+        Err(format!("Git 审查读取失败（{}，退出码 {code}）", args[0]))
+    } else {
+        Ok(bytes)
+    }
+}
+
+mod git;
+use git::{freeze_git, frozen_git_files, git_baseline};
 
 fn candidates(root: &Path, control: &Control, capture: &mut Capture) -> Vec<PathBuf> {
     let started = Instant::now();
@@ -951,7 +1018,6 @@ fn capture_file_inner(
     let bytes = bounded_read(path, control.max_file_bytes.min(remaining), Some(control))
         .map_err(|error| error.to_string())?;
     capture.timings.read_ms += read.elapsed().as_millis() as u64;
-    capture.stats.captured_bytes += bytes.len() as u64;
     control.check()?;
     let after = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if before.len() != after.len()
@@ -960,37 +1026,56 @@ fn capture_file_inner(
     {
         return Err("审查读取期间文件变化，已排除不可靠版本".into());
     }
+    let modified_ms = after
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_millis());
+    store_bytes(dir, prefix, rel, &bytes, modified_ms, control, capture).map(Some)
+}
+
+fn store_bytes(
+    dir: &Path,
+    prefix: &str,
+    rel: String,
+    bytes: &[u8],
+    modified_ms: u128,
+    control: &Control,
+    capture: &mut Capture,
+) -> std::result::Result<ReviewSnapshotFile, String> {
+    capture.stats.captured_bytes += bytes.len() as u64;
     let hash_start = Instant::now();
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write(&bytes);
+    hasher.write(bytes);
     let hash = hasher.finish();
-    let binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+    let binary = bytes.contains(&0) || std::str::from_utf8(bytes).is_err();
     capture.timings.hash_ms += hash_start.elapsed().as_millis() as u64;
     control.check()?;
     let baseline_path = if binary {
         None
     } else {
-        let rel_copy = format!("files/{prefix}-{}.txt", capture.files.len());
+        let index = if prefix == "git" {
+            capture.git_before.len()
+        } else {
+            capture.files.len()
+        };
+        let rel_copy = format!("files/{prefix}-{index}.txt");
         let write = Instant::now();
-        std::fs::write(dir.join(&rel_copy), &bytes)
+        std::fs::write(dir.join(&rel_copy), bytes)
             .map_err(|error| format!("审查临时副本不可写: {error}"))?;
         capture.timings.write_ms += write.elapsed().as_millis() as u64;
         control.check()?;
         Some(rel_copy)
     };
-    Ok(Some(ReviewSnapshotFile {
+    Ok(ReviewSnapshotFile {
         path: rel,
         size: bytes.len() as u64,
-        modified_ms: after
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |t| t.as_millis()),
+        modified_ms,
         hash,
         binary,
         baseline_path,
-    }))
+    })
 }
 
 pub(crate) fn bounded_read(
@@ -1208,6 +1293,96 @@ mod tests {
                 assert!(truncated);
             }
         }
+    }
+
+    #[test]
+    fn git_round_captures_four_files_across_index_and_commits_with_dirty_baseline() {
+        let fixture = Fixture::new();
+        let repo = fixture.workspace();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        let workspace = repo.join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        for path in ["App.tsx", "broker.rs", "mcp.rs", "worktree.rs", "已有.txt"] {
+            std::fs::write(workspace.join(path), "original\n").unwrap();
+        }
+        for n in 0..24 {
+            std::fs::write(workspace.join(format!("a{n}")), vec![b'a'; 32_000]).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "baseline"]);
+        std::fs::write(workspace.join("broker.rs"), "earlier edit\n").unwrap();
+        std::fs::write(workspace.join("已有.txt"), "unrelated\n").unwrap();
+        std::fs::write(workspace.join("untracked"), "pre-existing\n").unwrap();
+        let dir = fixture.snapshot("git-round");
+        let mut limit = control();
+        limit.max_bytes = 4096;
+        let start = capture_start(workspace.to_str().unwrap(), &dir, &limit).unwrap();
+        assert_eq!(start.state, ReviewState::Ready);
+        assert_eq!(start.files.len(), 3);
+        for path in ["App.tsx", "broker.rs", "mcp.rs", "worktree.rs"] {
+            std::fs::write(workspace.join(path), "first round\n").unwrap();
+        }
+        git(&["add", "project/mcp.rs"]);
+        git(&["commit", "-qm", "commit during turn"]);
+        git(&["add", "project/worktree.rs"]);
+        capture_end(&dir, &control()).unwrap();
+        // Distinguish index-only deletions (including at both boundaries) from
+        // an actual removal or a file that returns after being absent at start.
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first round"]);
+        git(&["rm", "--cached", "project/mcp.rs"]);
+        std::fs::remove_file(workspace.join("App.tsx")).unwrap();
+        let next = fixture.snapshot("git-next");
+        capture_start(workspace.to_str().unwrap(), &next, &control()).unwrap();
+        git(&["restore", "project/App.tsx"]);
+        git(&["rm", "--cached", "project/worktree.rs"]);
+        std::fs::remove_file(workspace.join("broker.rs")).unwrap();
+        std::fs::write(workspace.join("新 文件.txt"), "added\n").unwrap();
+        capture_end(&next, &control()).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        let next = finish_frozen(&next, &control()).unwrap();
+        assert_eq!(
+            next.review_state,
+            ReviewState::Ready,
+            "{:?}",
+            next.review_reason
+        );
+        assert_eq!(
+            next.diff
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("App.tsx", "A"), ("broker.rs", "D"), ("新 文件.txt", "A")]
+        );
+        let result = finish_frozen(&dir, &control()).unwrap();
+        assert_eq!(
+            result.review_state,
+            ReviewState::Ready,
+            "{:?}",
+            result.review_reason
+        );
+        let names: Vec<_> = result.diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["App.tsx", "broker.rs", "mcp.rs", "worktree.rs"]);
+        let lines = &result.diff.files[1].hunks[0].lines;
+        assert!(lines.contains(&"-earlier edit".to_owned()));
+        assert!(lines.contains(&"+first round".to_owned()));
     }
 
     #[test]
