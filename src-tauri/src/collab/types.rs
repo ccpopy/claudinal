@@ -32,7 +32,7 @@ fn default_workspace_mode() -> String {
 
 #[allow(dead_code)]
 fn default_permission_policy() -> String {
-    "ask_user".to_string()
+    "follow_session".to_string()
 }
 
 #[allow(dead_code)]
@@ -61,6 +61,13 @@ pub struct CustomAcpProviderConfig {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveCollabPolicy {
+    pub write_allowed: bool,
+    pub permission_policy: String, // "ask_user" | "auto_allow" | "read_only"
+    pub full_access: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -77,7 +84,7 @@ pub struct CollabRuntimeSettings {
     pub provider_responsibility_scopes: HashMap<String, String>,
     #[serde(default)]
     pub custom_acp_providers: Vec<CustomAcpProviderConfig>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_writes: bool,
     #[serde(default)]
     pub default_responsibility_scope: String,
@@ -87,6 +94,8 @@ pub struct CollabRuntimeSettings {
     pub default_workspace_mode: String,
     #[serde(default = "default_permission_policy")]
     pub default_permission_policy: String,
+    #[serde(default)]
+    pub session_permission_mode: Option<String>,
     #[serde(default = "default_max_workers")]
     pub max_workers: u32,
     #[serde(default = "default_max_challenge_rounds")]
@@ -94,7 +103,65 @@ pub struct CollabRuntimeSettings {
 }
 
 impl CollabRuntimeSettings {
+    pub fn resolve_effective_policy(&self) -> EffectiveCollabPolicy {
+        let session_mode = self
+            .session_permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match self.default_permission_policy.trim() {
+            "" | "follow_session" => match session_mode.unwrap_or("default") {
+                "bypassPermissions" | "fullAccess" => EffectiveCollabPolicy {
+                    write_allowed: true,
+                    permission_policy: "auto_allow".to_string(),
+                    full_access: true,
+                },
+                "acceptEdits" => EffectiveCollabPolicy {
+                    write_allowed: true,
+                    permission_policy: "auto_allow".to_string(),
+                    full_access: false,
+                },
+                "plan" => EffectiveCollabPolicy {
+                    write_allowed: false,
+                    permission_policy: "read_only".to_string(),
+                    full_access: false,
+                },
+                _ => EffectiveCollabPolicy {
+                    write_allowed: true,
+                    permission_policy: "ask_user".to_string(),
+                    full_access: false,
+                },
+            },
+            "read_only" => EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".to_string(),
+                full_access: false,
+            },
+            "auto_allow" => EffectiveCollabPolicy {
+                write_allowed: self.allow_writes,
+                permission_policy: if self.allow_writes {
+                    "auto_allow".to_string()
+                } else {
+                    "read_only".to_string()
+                },
+                full_access: matches!(session_mode, Some("bypassPermissions" | "fullAccess"))
+                    && self.allow_writes,
+            },
+            _ => EffectiveCollabPolicy {
+                write_allowed: self.allow_writes,
+                permission_policy: if self.allow_writes {
+                    "ask_user".to_string()
+                } else {
+                    "read_only".to_string()
+                },
+                full_access: false,
+            },
+        }
+    }
+
     pub fn coordinator_status(&self) -> Value {
+        let effective = self.resolve_effective_policy();
         serde_json::json!({
             "defaultProvider": self.default_provider,
             "enabledProviders": self.enabled_providers,
@@ -104,6 +171,10 @@ impl CollabRuntimeSettings {
             "defaultAllowedPaths": self.default_allowed_paths,
             "defaultWorkspaceMode": self.default_workspace_mode,
             "defaultPermissionPolicy": self.default_permission_policy,
+            "sessionPermissionMode": self.session_permission_mode,
+            "effectiveWriteAllowed": effective.write_allowed,
+            "effectivePermissionPolicy": effective.permission_policy,
+            "effectiveFullAccess": effective.full_access,
             "maxWorkers": self.max_workers,
             "maxChallengeRounds": self.max_challenge_rounds
         })
@@ -131,11 +202,12 @@ impl Default for CollabRuntimeSettings {
             provider_paths: HashMap::new(),
             provider_responsibility_scopes: HashMap::new(),
             custom_acp_providers: Vec::new(),
-            allow_writes: false,
+            allow_writes: true,
             default_responsibility_scope: String::new(),
             default_allowed_paths: Vec::new(),
             default_workspace_mode: default_workspace_mode(),
             default_permission_policy: default_permission_policy(),
+            session_permission_mode: None,
             max_workers: default_max_workers(),
             max_challenge_rounds: default_max_challenge_rounds(),
         }
@@ -511,29 +583,67 @@ const KNOWN_BOARD_TAGS: &[&str] = &[
 ];
 
 /// Extract canonical uppercase board tags (`DECISION`, `STATUS`, `RESULT`, `DONE`,
-/// `QUESTION`, `CHALLENGE`) from bracketed markers like `[DECISION]` or `[done]`
-/// outside markdown code spans.
+/// `QUESTION`, `CHALLENGE`) from the **leading header prefix** of a message
+/// (allowing leading whitespace, leading `@mention` tokens, and consecutive `[TAG]`
+/// markers), stopping immediately once regular body prose starts.
 #[allow(dead_code)]
 pub fn parse_board_tags(text: &str) -> Vec<String> {
-    let cleaned = strip_code_spans(text);
-    let bytes = cleaned.as_bytes();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut rest = text;
 
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(rel_close) = cleaned[i + 1..].find(']') {
-                let inner = cleaned[i + 1..i + 1 + rel_close].trim();
-                let upper = inner.to_ascii_uppercase();
-                if KNOWN_BOARD_TAGS.contains(&upper.as_str()) && seen.insert(upper.clone()) {
-                    out.push(upper);
-                }
-                i += 1 + rel_close + 1;
-                continue;
-            }
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
         }
-        i += 1;
+        if let Some(after_at) = rest.strip_prefix('@') {
+            let mut end = 0;
+            for (idx, ch) in after_at.char_indices() {
+                if idx == 0 {
+                    if ch.is_ascii_alphanumeric() {
+                        end = ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end == 0 || end > 32 || after_at[end..].starts_with('/') {
+                break;
+            }
+            rest = &after_at[end..];
+            if let Some(next_ch) = rest.chars().next() {
+                if matches!(next_ch, ',' | '，' | ':' | '：' | ';' | '；') {
+                    rest = &rest[next_ch.len_utf8()..];
+                } else if !next_ch.is_whitespace() && next_ch != '[' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let inner = after_open[..close_idx].trim();
+            if inner.contains('\n') {
+                break;
+            }
+            let upper = inner.to_ascii_uppercase();
+            if !KNOWN_BOARD_TAGS.contains(&upper.as_str()) {
+                break;
+            }
+            if seen.insert(upper.clone()) {
+                out.push(upper);
+            }
+            rest = &after_open[close_idx + 1..];
+            continue;
+        }
+        break;
     }
 
     out
@@ -640,17 +750,21 @@ mod tests {
     fn runtime_settings_defaults_match_contract() {
         let settings = CollabRuntimeSettings::default();
         assert!(!settings.enabled);
+        assert!(settings.allow_writes);
         assert_eq!(settings.default_provider, "antigravity");
         assert_eq!(settings.enabled_providers, vec!["antigravity", "claude"]);
         assert_eq!(settings.default_workspace_mode, "inherit");
-        assert_eq!(settings.default_permission_policy, "ask_user");
+        assert_eq!(settings.default_permission_policy, "follow_session");
+        assert_eq!(settings.session_permission_mode, None);
         assert_eq!(settings.max_workers, 4);
         assert_eq!(settings.max_challenge_rounds, 3);
 
         let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["allowWrites"], true);
         assert_eq!(value["defaultProvider"], "antigravity");
         assert_eq!(value["defaultWorkspaceMode"], "inherit");
-        assert_eq!(value["defaultPermissionPolicy"], "ask_user");
+        assert_eq!(value["defaultPermissionPolicy"], "follow_session");
+        assert_eq!(value["sessionPermissionMode"], Value::Null);
         assert_eq!(value["maxWorkers"], 4);
         assert_eq!(value["maxChallengeRounds"], 3);
         assert_eq!(value["customAcpProviders"], serde_json::json!([]));
@@ -658,6 +772,136 @@ mod tests {
         // Empty JSON object deserializes using defaults cleanly.
         let from_empty: CollabRuntimeSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, settings);
+
+        // coordinator_status exposes sessionPermissionMode and effective policy fields.
+        let mut full_settings = settings.clone();
+        full_settings.session_permission_mode = Some("fullAccess".into());
+        let status = full_settings.coordinator_status();
+        assert_eq!(status["sessionPermissionMode"], "fullAccess");
+        assert_eq!(status["effectiveWriteAllowed"], true);
+        assert_eq!(status["effectivePermissionPolicy"], "auto_allow");
+        assert_eq!(status["effectiveFullAccess"], true);
+    }
+
+    #[test]
+    fn resolve_effective_policy_covers_all_session_modes_and_overrides() {
+        let with_mode = |policy: &str, allow_writes: bool, session_mode: Option<&str>| {
+            CollabRuntimeSettings {
+                default_permission_policy: policy.into(),
+                allow_writes,
+                session_permission_mode: session_mode.map(str::to_string),
+                ..CollabRuntimeSettings::default()
+            }
+            .resolve_effective_policy()
+        };
+
+        // follow_session across all 5 session modes (+ None/unknown).
+        assert_eq!(
+            with_mode("follow_session", false, Some("bypassPermissions")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: true,
+            }
+        );
+        assert_eq!(
+            with_mode("follow_session", false, Some("fullAccess")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: true,
+            }
+        );
+        assert_eq!(
+            with_mode("follow_session", false, Some("acceptEdits")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("follow_session", true, Some("plan")),
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("follow_session", false, Some("default")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "ask_user".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("", false, None),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "ask_user".into(),
+                full_access: false,
+            }
+        );
+
+        // Explicit policy overrides: read_only, auto_allow, ask_user.
+        assert_eq!(
+            with_mode("read_only", true, Some("bypassPermissions")),
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("auto_allow", true, Some("bypassPermissions")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: true,
+            }
+        );
+        assert_eq!(
+            with_mode("auto_allow", true, Some("fullAccess")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: true,
+            }
+        );
+        assert_eq!(
+            with_mode("auto_allow", true, Some("default")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("auto_allow", false, Some("fullAccess")),
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("ask_user", true, Some("bypassPermissions")),
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "ask_user".into(),
+                full_access: false,
+            }
+        );
+        assert_eq!(
+            with_mode("ask_user", false, Some("bypassPermissions")),
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
     }
 
     #[test]
@@ -723,11 +967,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_board_tags_extracts_canonical_tags_outside_code() {
-        let text = "@coordinator [done] [DECISION] 采用 ACP，`[CHALLENGE]` 忽略，\
-                    ```md\n[QUESTION]\n```\n[Result] 见附表 [done] [UNKNOWN]";
-        let tags = parse_board_tags(text);
-        assert_eq!(tags, vec!["DONE", "DECISION", "RESULT"]);
+    fn parse_board_tags_only_extracts_leading_header_tags() {
+        assert_eq!(
+            parse_board_tags("@coordinator [done] [DECISION] 采用 ACP，正文里的 [RESULT] 和 [QUESTION] 忽略"),
+            vec!["DONE", "DECISION"]
+        );
+        assert_eq!(
+            parse_board_tags("[STATUS] [CHALLENGE] @coder 请修复第 42 行，完成后发 [RESULT]"),
+            vec!["STATUS", "CHALLENGE"]
+        );
+        assert_eq!(
+            parse_board_tags("@coordinator [RESULT] 已完成修改并验证通过"),
+            vec!["RESULT"]
+        );
+        assert_eq!(
+            parse_board_tags("@copy-auditor 请审查文案，完成后把结论作为 [RESULT] 发到 board"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_board_tags("`[RESULT]` 代码块内的标签忽略"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_board_tags("[UNKNOWN] [RESULT] 非法标签后停止扫描"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_board_tags("@coordinator: [RESULT] [result] 重复去重"),
+            vec!["RESULT"]
+        );
     }
 
     #[test]

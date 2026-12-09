@@ -132,7 +132,9 @@ import {
   enabledProviderList,
   loadCollabSettings,
   providerPathEnv,
-  toCollabRuntimeSettings
+  resolveEffectiveCollabPolicy,
+  toCollabRuntimeSettings,
+  type SessionPermissionMode
 } from "@/lib/collabSettings"
 import { getProjectEnv, loadProjectEnvStore } from "@/lib/projectEnv"
 import { saveMcpStatusCache } from "@/lib/mcp"
@@ -519,21 +521,32 @@ async function sendCliInput(
 const COLLAB_PREFIX_TAG = "[Claudinal 协同模式]"
 const COLLAB_PROMPT_SEPARATOR = "\n\n用户需求：\n"
 
-function buildCollaborationPrompt(text: string, cfg: ReturnType<typeof loadCollabSettings>) {
+function buildCollaborationPrompt(
+  text: string,
+  cfg: ReturnType<typeof loadCollabSettings>,
+  permissionMode?: SessionPermissionMode | null
+) {
   const enabledProviders = enabledProviderList(cfg)
+  const effective = resolveEffectiveCollabPolicy(cfg, permissionMode)
   const workspaceLabel =
     cfg.defaultWorkspaceMode === "worktree"
       ? "worktree（独立 Git Worktree 隔离）"
-      : "inherit（共享工作区）"
-  const writeLabel = cfg.allowWrites
-    ? "允许写入（需显式声明 writeAllowed=true 与 allowedPaths）"
-    : "默认只读分析与评审"
+      : "inherit（共享目录；目录不重叠优先并行，可能重叠再用 worktree）"
+  const permissionLine = effective.fullAccess
+    ? "当前会话为全部权限：可直接委派写代码任务（writeAllowed=true），助手自动继承完整修改权限，勿把编码任务限制为只读。"
+    : effective.writeAllowed && effective.permissionPolicy === "auto_allow"
+      ? "当前会话允许自动编辑：编码任务可设 writeAllowed=true，助手可直接修改分配范围内的文件。"
+      : effective.writeAllowed
+        ? "当前会话允许修改代码（敏感操作将询问用户）：编码任务可设 writeAllowed=true，并写清 allowedPaths。"
+        : "当前为只读模式（writeAllowed=false）：所有助手仅做阅读、分析与方案评审。"
   // 包装尽量短，避免污染 AI title 和侧栏会话标题；详细职责放在 swarm_status 工具返回里，
   // Claude 自己第一次调用 swarm_status 时获取。
   const header = [
-    `${COLLAB_PREFIX_TAG} 你是蜂群协调者（Swarm Coordinator），请使用已加载的 claudinal_collab MCP 工具组织多 Agent 协同完成本任务。`,
-    `流程：先 swarm_status 查看可用 Agent 与策略 → swarm_create 创建蜂群 → 按需并行 swarm_add_worker（支持 Antigravity ACP / Codex / Claude / OpenCode / 自定义 ACP）→ 通过 swarm_board_post 与 swarm_send 开展多 Agent 讨论及最多 ${cfg.maxChallengeRounds} 轮对抗审查 → swarm_wait 等待进展 → swarm_verify 独立验证并汇总结论。`,
-    `配置：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；工作区 ${workspaceLabel}；写入策略：${writeLabel}；最大并发 ${cfg.maxWorkers}。`
+    `${COLLAB_PREFIX_TAG} 你是统筹者与独立审核者（Router–Worker + Review Gate），请使用已加载的 claudinal_collab MCP 工具组织多 Agent 协同完成本任务。`,
+    `分工与并行：先调用 swarm_status 查看可用助手与权限，再 swarm_create 创建蜂群；按前后端/模块规划拆分任务，明确各助手文件边界与共享接口契约（禁止多助手修改同一文件），并行 swarm_add_worker 派发助手（如 Antigravity / Codex / Claude / OpenCode / 自定义 ACP；目录不重叠优先共享目录并行，可能重叠再用 worktree）。`,
+    `静默等待与独立验收：派发后调用 swarm_wait(swarmId, waitForIdle=true) 静默等待全部助手收尾，避免过程打扰；助手完成后务必独立审核实际改动（核查 changedFiles / git diff）并调用 swarm_verify 验证，发现问题用 swarm_send(challenge=true) 带具体文件路径与行号打回返工（最多 ${cfg.maxChallengeRounds} 轮），验收通过后再汇总交付。`,
+    `权限策略：${permissionLine}`,
+    `配置：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；工作区 ${workspaceLabel}；最大并发 ${cfg.maxWorkers}。`
   ].join("\n")
   return `${header}${COLLAB_PROMPT_SEPARATOR}${text}`
 }
@@ -2523,7 +2536,9 @@ export default function App() {
         collabMcpEnabled: collabCfg.enabled,
         collabProviderPaths: providerPathEnv(collabCfg),
         collabEnabledProviders: enabledProviderList(collabCfg),
-        collabSettings: collabCfg.enabled ? toCollabRuntimeSettings(collabCfg) : undefined
+        collabSettings: collabCfg.enabled
+          ? toCollabRuntimeSettings(collabCfg, launchPermissionMode)
+          : undefined
       })
       owner.fork = null
       const runtimeCapabilities = await claudeCapabilities(id).catch(() => null)
@@ -2795,7 +2810,7 @@ export default function App() {
         if (task.context.collaborationMode) {
           const cfg = loadCollabSettings()
           if (!cfg.enabled) throw new Error("请先启用协同配置后重试")
-          text = buildCollaborationPrompt(text, cfg)
+          text = buildCollaborationPrompt(text, cfg, task.context.permissionMode)
         }
       }
       const trust = await claudeWorkspaceTrustInfo(owner.project.cwd)
@@ -4546,6 +4561,7 @@ export default function App() {
               onOpenChange={setShowCollabFlow}
               cwd={project?.cwd ?? null}
               currentSessionId={jsonlSessionId}
+              currentPermissionMode={planMode ? "plan" : sessionPermissionMode}
             />
           </Suspense>
         )}

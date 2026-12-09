@@ -378,7 +378,7 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
                         "workspaceMode": { "type": "string", "enum": ["inherit", "worktree"] },
                         "writeAllowed": { "type": "boolean" },
                         "allowedPaths": { "type": "array", "items": { "type": "string" } },
-                        "permissionPolicy": { "type": "string", "enum": ["ask_user", "auto_allow", "read_only"] },
+                        "permissionPolicy": { "type": "string", "enum": ["follow_session", "ask_user", "auto_allow", "read_only"] },
                         "model": { "type": "string" },
                         "thoughtLevel": { "type": "string" },
                         "mode": { "type": "string" },
@@ -407,12 +407,16 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
             swarm_board_read,
             {
                 "name": "swarm_wait",
-                "description": "Sleep zero-polling until new board messages arrive after sinceSeq, a worker finishes, or a permission/auth prompt requires attention.",
+                "description": "Sleep zero-polling until workers finish (with waitForIdle=true), non-coordinator board messages arrive after sinceSeq, or a permission/auth prompt requires attention.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "swarmId": { "type": "string" },
                         "sinceSeq": { "type": "integer", "minimum": 0 },
+                        "waitForIdle": {
+                            "type": "boolean",
+                            "description": "When true, wait until all active workers become idle/finished or require human attention (ideal after dispatching parallel coding workers)."
+                        },
                         "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 120 }
                     },
                     "required": ["swarmId"],
@@ -644,6 +648,20 @@ mod tests {
         assert_eq!(
             worker_names,
             vec!["swarm_status", "swarm_board_read", "swarm_board_post"]
+        );
+
+        let wait_tool = coord_tools
+            .iter()
+            .find(|t| t["name"] == "swarm_wait")
+            .unwrap();
+        assert_eq!(wait_tool["inputSchema"]["required"], json!(["swarmId"]));
+        assert_eq!(
+            wait_tool["inputSchema"]["properties"]["waitForIdle"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            wait_tool["inputSchema"]["properties"]["sinceSeq"]["type"],
+            json!("integer")
         );
     }
 
@@ -935,6 +953,161 @@ mod tests {
             .await
             .expect("cancelled swarm_wait must not delay shutdown")
             .unwrap();
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_swarm_status_workflow_hint_and_swarm_wait_wait_for_idle() {
+        let tmp = TempDir::new("claudinal-mcp-wait-idle");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let mut settings = CollabRuntimeSettings::default();
+        settings.enabled = true;
+        settings.session_permission_mode = Some("bypassPermissions".into());
+        settings.default_provider = "mock-acp".into();
+        settings.enabled_providers = vec!["mock-acp".into()];
+        settings.custom_acp_providers = vec![crate::collab::types::CustomAcpProviderConfig {
+            id: "mock-acp".into(),
+            label: "Mock ACP".into(),
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: vec![
+                "--exact".into(),
+                "collab::acp::tests::mock_acp_child_process".into(),
+                "--nocapture".into(),
+            ],
+            env: std::collections::HashMap::from([(
+                "CLAUDINAL_MOCK_ACP_MODE".into(),
+                "normal".into(),
+            )]),
+            responsibility_scope: "test".into(),
+            enabled: true,
+        }];
+
+        let cfg = McpConfig {
+            role: "coordinator".into(),
+            broker_url: None,
+            broker_token: None,
+            swarm_id: None,
+            worker_name: None,
+            runtime_cwd: Some(work_dir.display().to_string()),
+            runtime_session_id: None,
+            settings,
+        };
+
+        let status_res = run_mcp_session(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "swarm_status", "arguments": {} }
+            })],
+            cfg.clone(),
+            Some(broker.clone()),
+        )
+        .await;
+        let status_json: Value =
+            serde_json::from_str(status_res[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(status_json["settings"]["effectiveFullAccess"], json!(true));
+        assert_eq!(status_json["settings"]["effectiveWriteAllowed"], json!(true));
+        assert_eq!(
+            status_json["settings"]["effectivePermissionPolicy"],
+            json!("auto_allow")
+        );
+        assert!(status_json["workflowHint"]
+            .as_str()
+            .unwrap()
+            .contains("waitForIdle=true"));
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Wait Idle MCP".into(),
+                goal: "Test waitForIdle over MCP".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(cfg.settings.clone()),
+            })
+            .await
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            broker.add_worker(
+                crate::collab::broker::CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "coder-a".into(),
+                    role: "Frontend".into(),
+                    provider: "mock-acp".into(),
+                    brief: "Implement UI".into(),
+                    workspace_mode: None,
+                    write_allowed: None,
+                    allowed_paths: None,
+                    permission_policy: None,
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None
+            ),
+            broker.add_worker(
+                crate::collab::broker::CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "coder-b".into(),
+                    role: "Backend".into(),
+                    provider: "mock-acp".into(),
+                    brief: "Implement API".into(),
+                    workspace_mode: None,
+                    write_allowed: None,
+                    allowed_paths: None,
+                    permission_policy: None,
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None
+            ),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let wait_responses = run_mcp_session(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "swarm_wait",
+                    "arguments": {
+                        "swarmId": swarm.id,
+                        "waitForIdle": true,
+                        "timeoutSecs": 15
+                    }
+                }
+            })],
+            cfg,
+            Some(broker.clone()),
+        )
+        .await;
+        assert_eq!(wait_responses.len(), 1);
+        assert!(wait_responses[0]["result"].get("isError").is_none());
+        let wait_json: Value = serde_json::from_str(
+            wait_responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wait_json["timedOut"], json!(false));
+        assert_eq!(wait_json["allWorkersIdle"], json!(true));
+        let workers = wait_json["workersSummary"].as_array().unwrap();
+        assert_eq!(workers.len(), 2);
+        assert!(workers.iter().all(|w| w["status"] == json!("idle")));
+
         broker.shutdown().await;
     }
 }

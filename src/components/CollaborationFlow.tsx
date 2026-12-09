@@ -9,7 +9,6 @@ import {
   Clock,
   Copy,
   ExternalLink,
-  FileCheck,
   FileDiff,
   FileEdit,
   FilePlus,
@@ -27,12 +26,12 @@ import {
   Reply,
   Send,
   ShieldAlert,
-  Sparkles,
   Terminal,
   Trash2,
   Users,
   Wrench,
-  X
+  X,
+  XCircle
 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog } from "@/components/ConfirmDialog"
@@ -51,9 +50,11 @@ import {
   enabledProviderList,
   loadCollabSettings,
   providerPathEnv,
+  resolveEffectiveCollabPolicy,
   toCollabRuntimeSettings,
   type CollabSettings,
-  type CollabWorkspaceMode
+  type CollabWorkspaceMode,
+  type SessionPermissionMode
 } from "@/lib/collabSettings"
 import {
   collabAddWorker,
@@ -90,6 +91,7 @@ export interface CollaborationFlowProps {
   onOpenChange: (open: boolean) => void
   cwd: string | null
   currentSessionId?: string | null
+  currentPermissionMode?: SessionPermissionMode
 }
 
 export type SwarmConsoleTab = "board" | "workers" | "changes"
@@ -208,23 +210,17 @@ const KNOWN_SEMANTIC_TAGS = [
 const KNOWN_SEMANTIC_TAG_SET = new Set<string>(KNOWN_SEMANTIC_TAGS)
 
 const BUILTIN_PROVIDER_LABELS: Record<string, string> = {
-  antigravity: "Antigravity ACP",
+  antigravity: "Antigravity",
   codex: "Codex",
   claude: "Claude",
   opencode: "OpenCode"
 }
 
-const PROTOCOL_LABELS: Record<string, string> = {
-  acp: "ACP",
-  native_codex: "Codex CLI",
-  native_claude: "Claude CLI",
-  native_opencode: "OpenCode CLI"
-}
-
 const PERMISSION_POLICY_LABELS: Record<string, string> = {
-  ask_user: "人工审批",
-  auto_allow: "工作区自动放行",
-  read_only: "只读拦截"
+  follow_session: "跟随会话权限",
+  ask_user: "操作前问你",
+  auto_allow: "项目内自动允许",
+  read_only: "禁止修改"
 }
 
 const PERMISSION_OPTION_LABELS: Record<string, string> = {
@@ -258,12 +254,12 @@ const WORKER_STATUS_META: Record<
     dotClass: "bg-primary animate-pulse"
   },
   waiting_permission: {
-    label: "待审批",
+    label: "等你批准",
     badgeVariant: "warn",
     dotClass: "bg-warn animate-pulse"
   },
   auth_required: {
-    label: "需登录",
+    label: "需要登录",
     badgeVariant: "warn",
     dotClass: "bg-warn animate-pulse"
   },
@@ -283,7 +279,7 @@ const WORKER_STATUS_META: Record<
     dotClass: "bg-muted-foreground/40"
   },
   closed: {
-    label: "已关闭",
+    label: "已退出",
     badgeVariant: "outline",
     dotClass: "bg-muted-foreground/40"
   },
@@ -658,9 +654,63 @@ function stripMarkdownCodeSpans(text: string): string {
   return text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ")
 }
 
+const LEADING_BOARD_MENTION_RE =
+  /^@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})(?:([,，、:：;；])|(?=$|\s|\[))/
+
+interface LeadingBoardHeader {
+  tags: string[]
+  leadingMentionTokens: string[]
+  rest: string
+}
+
+/**
+ * Scan the leading header prefix of a board message (whitespace, leading `@mention`
+ * tokens, and consecutive known `[TAG]` markers), stopping immediately once regular
+ * body prose starts. Mirrors Rust `parse_board_tags` in `src-tauri/src/collab/types.rs`.
+ */
+function scanLeadingBoardHeader(text: string): LeadingBoardHeader {
+  const tags: string[] = []
+  const seenTags = new Set<string>()
+  const leadingMentionTokens: string[] = []
+  let rest = text
+
+  while (true) {
+    rest = rest.trimStart()
+    if (!rest) break
+
+    if (rest.startsWith("@")) {
+      const match = LEADING_BOARD_MENTION_RE.exec(rest)
+      if (!match) break
+      leadingMentionTokens.push(match[0])
+      rest = rest.slice(match[0].length)
+      continue
+    }
+
+    if (rest.startsWith("[")) {
+      const closeIdx = rest.indexOf("]")
+      if (closeIdx === -1) break
+      const inner = rest.slice(1, closeIdx).trim()
+      if (inner.includes("\n")) break
+      const upper = inner.toUpperCase()
+      if (!KNOWN_SEMANTIC_TAG_SET.has(upper)) break
+      if (!seenTags.has(upper)) {
+        seenTags.add(upper)
+        tags.push(upper)
+      }
+      rest = rest.slice(closeIdx + 1)
+      continue
+    }
+
+    break
+  }
+
+  return { tags, leadingMentionTokens, rest }
+}
+
 /**
  * Extract canonical uppercase semantic board tags (`[DECISION]`, `[STATUS]`,
- * `[RESULT]`, `[DONE]`, `[CHALLENGE]`, `[QUESTION]`), merged with backend tags.
+ * `[RESULT]`, `[DONE]`, `[CHALLENGE]`, `[QUESTION]`) strictly from the leading
+ * header prefix, merged with backend tags.
  */
 export function parseBoardSemanticTags(
   text: string,
@@ -676,12 +726,7 @@ export function parseBoardSemanticTags(
     }
   }
   for (const tag of existingTags) add(tag)
-  const cleaned = stripMarkdownCodeSpans(text)
-  const regex = /\[([a-zA-Z]+)\]/g
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(cleaned)) !== null) {
-    add(match[1])
-  }
+  for (const tag of scanLeadingBoardHeader(text).tags) add(tag)
   return out
 }
 
@@ -802,10 +847,6 @@ function providerDisplayName(
   )
 }
 
-function protocolDisplayName(protocol: string): string {
-  return PROTOCOL_LABELS[protocol] ?? protocol.toUpperCase()
-}
-
 function permissionPolicyDisplayName(policy: string): string {
   return PERMISSION_POLICY_LABELS[policy] ?? policy
 }
@@ -831,20 +872,93 @@ function permissionOptionButtonVariant(
   return "outline"
 }
 
-function semanticTagVariant(tag: string): BadgeVariant {
-  switch (tag) {
-    case "DECISION":
-      return "primary"
-    case "RESULT":
-    case "DONE":
-      return "success"
-    case "CHALLENGE":
-    case "QUESTION":
-      return "warn"
-    default:
-      return "secondary"
-  }
+/** 内部协议标签 → 用户能看懂的消息类型；一条消息只展示优先级最高的一个。 */
+const MESSAGE_KIND_META: Record<string, { label: string; variant: BadgeVariant }> = {
+  CHALLENGE: { label: "质疑", variant: "warn" },
+  QUESTION: { label: "提问", variant: "warn" },
+  DECISION: { label: "决定", variant: "primary" },
+  RESULT: { label: "结论", variant: "success" },
+  DONE: { label: "已完成", variant: "success" },
+  STATUS: { label: "进展", variant: "secondary" }
 }
+
+const MESSAGE_KIND_PRIORITY = [
+  "CHALLENGE",
+  "QUESTION",
+  "DECISION",
+  "RESULT",
+  "DONE",
+  "STATUS"
+] as const
+
+export function primaryMessageKind(
+  tags: readonly string[]
+): { label: string; variant: BadgeVariant } | null {
+  for (const tag of MESSAGE_KIND_PRIORITY) {
+    if (tags.includes(tag)) return MESSAGE_KIND_META[tag]
+  }
+  return null
+}
+
+/**
+ * 把正文里的 `[RESULT]` 等协议标签换成人话：开头的标签（含紧跟在开头 `@点名` 之后的）
+ * 直接去掉（已由类型徽章表达），句中的替换为「结论」等中文词，避免断句；代码块内保持原样。
+ */
+export function stripSemanticTags(
+  text: string,
+  options?: { stripMentions?: boolean }
+): string {
+  const tagGroup = `(${KNOWN_SEMANTIC_TAGS.join("|")})`
+  const inline = new RegExp(`\\[${tagGroup}\\]`, "gi")
+  const header = scanLeadingBoardHeader(text)
+  const strippedLeading = options?.stripMentions
+    ? header.rest
+    : header.tags.length > 0
+      ? [...header.leadingMentionTokens, header.rest].filter(Boolean).join(" ")
+      : text.trim()
+
+  return strippedLeading
+    .split(/(```[\s\S]*?```|`[^`\n]*`)/)
+    .map((part, idx) =>
+      idx % 2 === 1
+        ? part
+        : part.replace(
+            inline,
+            (_, tag: string) =>
+              `「${MESSAGE_KIND_META[tag.toUpperCase()]?.label ?? tag}」`
+          )
+    )
+    .join("")
+    .trim()
+}
+
+/** 头部已经写明「发给谁」，正文开头的连续 @点名 就不再重复。 */
+export function stripLeadingMentions(text: string): string {
+  return text
+    .replace(/^(?:@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}[\s,，、:：;；]*)+/, "")
+    .trim()
+}
+
+function boardAuthorName(author: string): string {
+  const lower = author.toLowerCase()
+  if (lower === "coordinator") return "协调者"
+  if (lower === "user") return "你"
+  if (lower === "all") return "所有人"
+  return author
+}
+
+function previewText(text: string, max: number): string {
+  const flat = stripSemanticTags(text).replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat
+}
+
+function basename(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  return parts[parts.length - 1] ?? path
+}
+
+const BACKGROUND_HINT = "关闭窗口不会打断助手，它们会在后台继续工作。"
+const LONG_MESSAGE_CHARS = 240
 
 function workerEffectiveStatus(
   worker: SwarmWorker,
@@ -869,15 +983,11 @@ function formatTime(value: string | null | undefined): string {
   return date.toLocaleString()
 }
 
-function formatShortTime(value: string | null | undefined): string {
-  if (!value) return "—"
+function formatClockTime(value: string | null | undefined): string {
+  if (!value) return ""
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit"
-  })
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -909,20 +1019,60 @@ function buildOverridesFromSettings(
   }))
 }
 
-function defaultAddWorkerDraft(cfg: CollabSettings): AddWorkerDraft {
+export function defaultAddWorkerDraft(
+  cfg: CollabSettings,
+  currentPermissionMode?: SessionPermissionMode | null
+): AddWorkerDraft {
   const options = buildAvailableWorkerProviders(cfg)
   const provider =
     options.find((o) => o.value === cfg.defaultProvider)?.value ??
     options[0]?.value ??
     "antigravity"
+  const effective = resolveEffectiveCollabPolicy(cfg, currentPermissionMode)
   return {
     name: "",
     provider,
     role: "架构与代码评审",
     workspaceMode: cfg.defaultWorkspaceMode,
-    writeAllowed: cfg.allowWrites,
+    writeAllowed: effective.writeAllowed,
     allowedPathsText: cfg.defaultAllowedPaths.join(", "),
     brief: ""
+  }
+}
+
+export function buildAddWorkerRequest(
+  swarmId: string,
+  draft: AddWorkerDraft,
+  cfg: Pick<CollabSettings, "defaultPermissionPolicy">
+): {
+  swarmId: string
+  name: string
+  role: string
+  provider: string
+  brief: string
+  workspaceMode: CollabWorkspaceMode
+  writeAllowed: boolean
+  allowedPaths: string[]
+  permissionPolicy: CollabSettings["defaultPermissionPolicy"]
+} {
+  const allowedPaths = draft.writeAllowed
+    ? draft.allowedPathsText
+        .split(/[\r\n,]+/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+    : []
+  return {
+    swarmId,
+    name: draft.name.trim(),
+    role: draft.role.trim() || "协作分析",
+    provider: draft.provider,
+    brief: draft.brief.trim(),
+    workspaceMode: draft.workspaceMode,
+    writeAllowed: draft.writeAllowed,
+    allowedPaths,
+    permissionPolicy: draft.writeAllowed
+      ? cfg.defaultPermissionPolicy
+      : "read_only"
   }
 }
 
@@ -930,7 +1080,8 @@ export function CollaborationFlow({
   open,
   onOpenChange,
   cwd,
-  currentSessionId
+  currentSessionId,
+  currentPermissionMode
 }: CollaborationFlowProps) {
   const [swarms, setSwarms] = useState<SwarmSession[]>([])
   const [legacyFlows, setLegacyFlows] = useState<CollabFlow[]>([])
@@ -955,7 +1106,7 @@ export function CollaborationFlow({
 
   const [showAddWorkerForm, setShowAddWorkerForm] = useState(false)
   const [addWorkerDraft, setAddWorkerDraft] = useState<AddWorkerDraft>(() =>
-    defaultAddWorkerDraft(loadCollabSettings())
+    defaultAddWorkerDraft(loadCollabSettings(), currentPermissionMode)
   )
   const [addingWorker, setAddingWorker] = useState(false)
 
@@ -1024,9 +1175,15 @@ export function CollaborationFlow({
 
   useEffect(() => {
     if (!open) return
-    setAddWorkerDraft(defaultAddWorkerDraft(loadCollabSettings()))
     void reload()
   }, [open, reload])
+
+  useEffect(() => {
+    if (!open || showAddWorkerForm) return
+    setAddWorkerDraft(
+      defaultAddWorkerDraft(loadCollabSettings(), currentPermissionMode)
+    )
+  }, [currentPermissionMode, open, showAddWorkerForm])
 
   // Real-time event-driven subscription (replaces V1 2s polling!)
   useEffect(() => {
@@ -1116,7 +1273,7 @@ export function CollaborationFlow({
         claudeSessionId: currentSessionId ?? null,
         maxWorkers: cfg.maxWorkers,
         maxChallengeRounds: cfg.maxChallengeRounds,
-        settings: toCollabRuntimeSettings(cfg)
+        settings: toCollabRuntimeSettings(cfg, currentPermissionMode)
       })
       upsertSwarmState(created)
       setSelectedLegacyFlowId(null)
@@ -1124,13 +1281,19 @@ export function CollaborationFlow({
       setActiveTab("board")
       setNewSwarmDraft({ title: "", goal: "" })
       setShowNewSwarmForm(false)
-      toast.success("蜂群已创建")
+      toast.success("任务已创建")
     } catch (e) {
       console.error("[collab] collabCreateSwarm failed:", e)
     } finally {
       setCreatingSwarm(false)
     }
-  }, [cwd, currentSessionId, newSwarmDraft, upsertSwarmState])
+  }, [
+    currentPermissionMode,
+    cwd,
+    currentSessionId,
+    newSwarmDraft,
+    upsertSwarmState
+  ])
 
   const handleDeleteSwarm = useCallback(
     async (swarmId: string, discard: boolean) => {
@@ -1140,12 +1303,11 @@ export function CollaborationFlow({
         const retained = await collabDeleteSwarm(swarmId, discard)
         setSwarms((prev) => prev.filter((s) => s.id !== swarmId))
         setSelectedSwarmId((cur) => (cur === swarmId ? null : cur))
-        toast.success("蜂群已删除", retained?.length ? {
-          description: `已保留工作树：${retained.join("、")}`,
+        toast.success("任务已删除", retained?.length ? {
+          description: `已保留独立副本：${retained.join("、")}`,
         } : undefined)
       } catch (e) {
         console.error("[collab] collabDeleteSwarm failed:", e)
-        toast.error("删除蜂群失败，请检查工作树后重试")
       } finally {
         markBusy(key, false)
       }
@@ -1156,29 +1318,15 @@ export function CollaborationFlow({
   const handleAddWorker = useCallback(async () => {
     if (!selectedSwarm) return
     const name = addWorkerDraft.name.trim()
-    const role = addWorkerDraft.role.trim()
     const brief = addWorkerDraft.brief.trim()
     if (!name || !brief) return
     setAddingWorker(true)
     try {
       const cfg = loadCollabSettings()
-      const allowedPaths = addWorkerDraft.writeAllowed
-        ? addWorkerDraft.allowedPathsText
-            .split(/[\r\n,]+/)
-            .map((p) => p.trim())
-            .filter(Boolean)
-        : []
-      const updated = await collabAddWorker({
-        swarmId: selectedSwarm.id,
-        name,
-        role: role || "协作分析",
-        provider: addWorkerDraft.provider,
-        brief,
-        workspaceMode: addWorkerDraft.workspaceMode,
-        writeAllowed: addWorkerDraft.writeAllowed,
-        allowedPaths,
-        permissionPolicy: cfg.defaultPermissionPolicy
-      }, toCollabRuntimeSettings(cfg))
+      const updated = await collabAddWorker(
+        buildAddWorkerRequest(selectedSwarm.id, addWorkerDraft, cfg),
+        toCollabRuntimeSettings(cfg, currentPermissionMode)
+      )
       upsertSwarmState(updated)
       const addedWorker =
         updated.workers.find(
@@ -1188,15 +1336,15 @@ export function CollaborationFlow({
         setSelectedWorkerName(addedWorker.name)
       }
       setActiveTab("workers")
-      setAddWorkerDraft(defaultAddWorkerDraft(cfg))
+      setAddWorkerDraft(defaultAddWorkerDraft(cfg, currentPermissionMode))
       setShowAddWorkerForm(false)
-      toast.success("Agent 已加入蜂群")
+      toast.success("助手已加入")
     } catch (e) {
       console.error("[collab] collabAddWorker failed:", e)
     } finally {
       setAddingWorker(false)
     }
-  }, [addWorkerDraft, selectedSwarm, upsertSwarmState])
+  }, [addWorkerDraft, currentPermissionMode, selectedSwarm, upsertSwarmState])
 
   const handlePostBoard = useCallback(async () => {
     if (!selectedSwarm) return
@@ -1349,7 +1497,7 @@ export function CollaborationFlow({
       try {
         const overrides = buildOverridesFromSettings(loadCollabSettings())
         await collabOpenProviderLogin(provider, overrides)
-        toast.success("已打开终端登录窗口")
+        toast.success("已打开登录窗口，请在终端里完成登录")
       } catch (e) {
         console.error("[collab] collabOpenProviderLogin failed:", e)
       } finally {
@@ -1376,7 +1524,7 @@ export function CollaborationFlow({
       })
       upsertSwarmState(updated)
       setVerifyCommand("")
-      toast.success("验证命令执行完成")
+      toast.success("检查已运行完成")
     } catch (e) {
       console.error("[collab] collabVerifySwarm failed:", e)
     } finally {
@@ -1501,18 +1649,18 @@ export function CollaborationFlow({
           <ConfirmDialog
             open={deleteTarget !== null}
             onOpenChange={(next) => { if (!next) setDeleteTarget(null) }}
-            title={`删除蜂群「${deleteTarget?.title ?? ""}」？`}
+            title={`删除任务「${deleteTarget?.title ?? ""}」？`}
             description={<>
-              <p>将关闭此蜂群的 Agent 并删除讨论记录。</p>
+              <p>参与的助手会退出，讨论记录也会删除。</p>
               {deleteTarget?.workers.some((worker) => worker.worktreeBranch) && (
                 <label className="mt-3 flex items-start gap-2">
                   <input type="checkbox" className="mt-1" checked={discardWorktrees}
                     onChange={(e) => setDiscardWorktrees(e.target.checked)} />
-                  同时丢弃工作树内未提交的文件和未合并的分支
+                  同时丢弃独立副本里未提交的文件和未合并的分支
                 </label>
               )}
             </>}
-            confirmText={discardWorktrees ? "删除蜂群并丢弃改动" : "删除蜂群"}
+            confirmText={discardWorktrees ? "删除并丢弃改动" : "删除任务"}
             destructive
             onConfirm={() => { if (deleteTarget) return handleDeleteSwarm(deleteTarget.id, discardWorktrees) }}
           />
@@ -1607,6 +1755,8 @@ export function CollaborationConsoleView({
     [swarms, selectedSwarm?.id]
   )
 
+  const projectName = cwd ? basename(cwd) : null
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       {/* Header */}
@@ -1614,22 +1764,16 @@ export function CollaborationConsoleView({
         <div className="flex min-w-0 items-center gap-2">
           <Bot className="size-4 shrink-0 text-muted-foreground" />
           {headerTitle ?? <h2 className="text-sm font-medium">蜂群协同</h2>}
-          <Badge variant="outline" className="font-sans text-[12px]">
-            {loading ? "加载中" : `${swarms.length} 个蜂群`}
-          </Badge>
-          {cwd && (
+          {projectName && (
             <span
-              className="hidden truncate font-mono text-xs text-muted-foreground sm:inline"
-              title={cwd}
+              className="truncate text-xs text-muted-foreground"
+              title={cwd ?? undefined}
             >
-              {cwd}
+              · {projectName}
             </span>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="hidden text-[12px] text-muted-foreground md:inline">
-            后台持久运行，关闭面板不会中断 Agent
-          </span>
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             variant="ghost"
             size="icon"
@@ -1637,7 +1781,7 @@ export function CollaborationConsoleView({
             onClick={onRefresh}
             disabled={loading}
             aria-label="刷新"
-            title="刷新蜂群状态"
+            title="刷新"
           >
             <RefreshCw className={cn("size-4", loading && "animate-spin")} />
           </Button>
@@ -1655,89 +1799,52 @@ export function CollaborationConsoleView({
         </div>
       </div>
 
-      {/* Top Triage Bar (Zero-Shift fixed row) */}
-      {cwd && (
-        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
-          <button
+      {/* 只在真的需要用户介入时出现 */}
+      {cwd && triage.firstNeedsYouTarget && (
+        <div className="flex items-center gap-2 border-b border-warn/30 bg-warn/10 px-4 py-2 text-xs">
+          <ShieldAlert className="size-4 shrink-0 text-warn" />
+          <span className="font-medium text-foreground">
+            有 {triage.needsYou} 项需要你处理
+          </span>
+          <span className="text-muted-foreground">
+            助手在等你批准操作或完成登录
+          </span>
+          <Button
             type="button"
-            disabled={!triage.firstNeedsYouTarget}
+            size="sm"
+            variant="outline"
+            className="ml-auto h-7 px-2.5 text-xs"
             onClick={() =>
               triage.firstNeedsYouTarget &&
               onJumpToTarget(triage.firstNeedsYouTarget)
             }
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 transition-colors tabular-nums",
-              triage.needsYou > 0
-                ? "border-warn/60 bg-warn/15 font-medium text-warn ring-1 ring-warn/40 hover:bg-warn/20 cursor-pointer"
-                : "border-border bg-background text-muted-foreground cursor-default"
-            )}
           >
-            <ShieldAlert className="size-3.5" />
-            <span>待处理 (Needs You)</span>
-            <span className="font-mono">{triage.needsYou}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!triage.firstWorkingTarget}
-            onClick={() =>
-              triage.firstWorkingTarget &&
-              onJumpToTarget(triage.firstWorkingTarget)
-            }
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-muted-foreground tabular-nums transition-colors",
-              triage.firstWorkingTarget &&
-                "hover:text-foreground cursor-pointer"
-            )}
-          >
-            <span
-              className={cn(
-                "size-1.5 rounded-full",
-                triage.working > 0
-                  ? "bg-primary animate-pulse"
-                  : "bg-muted-foreground/40"
-              )}
-            />
-            <span>运行中</span>
-            <span className="font-mono">{triage.working}</span>
-          </button>
-
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-muted-foreground tabular-nums">
-            <span className="size-1.5 rounded-full bg-muted-foreground/50" />
-            <span>空闲</span>
-            <span className="font-mono">{triage.idle}</span>
-          </span>
-
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-muted-foreground tabular-nums">
-            <span className="size-1.5 rounded-full bg-connected" />
-            <span>已完成</span>
-            <span className="font-mono">{triage.done}</span>
-          </span>
-
-          <span className="ml-auto text-[11px] text-muted-foreground md:hidden">
-            后台持久运行，关闭面板不会中断 Agent
-          </span>
+            去处理
+          </Button>
         </div>
       )}
 
       {/* Body */}
       {!cwd ? (
         <div className="grid flex-1 place-items-center px-6 text-center text-sm text-muted-foreground">
-          请先选择项目，再查看蜂群协同。
+          先打开一个项目，再使用蜂群协同。
         </div>
       ) : swarms.length === 0 && legacyFlows.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
-              <span>正在加载蜂群协同…</span>
+              <span>正在加载…</span>
             </div>
           ) : (
             <>
-              <div className="max-w-md space-y-1.5">
-                <div className="text-sm font-medium">当前项目还没有蜂群会话</div>
-                <p className="text-xs text-muted-foreground">
-                  开启协同模式后可由 Claude 协调多 Agent 协作，也可直接新建蜂群手动拉起 Antigravity ACP、Codex 等 Agent 进行讨论与开发。
+              <div className="grid size-11 place-items-center rounded-full bg-muted">
+                <Users className="size-5 text-muted-foreground" />
+              </div>
+              <div className="max-w-sm space-y-1.5">
+                <div className="text-sm font-medium">还没有协作任务</div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  开启协同后，Claude 会在需要时邀请其他 AI 助手一起分工、互相检查。你也可以自己新建一个任务。
                 </p>
               </div>
               {showNewSwarmForm ? (
@@ -1751,38 +1858,38 @@ export function CollaborationConsoleView({
                   />
                 </div>
               ) : (
-                <Button
-                  size="sm"
-                  onClick={() => onToggleNewSwarmForm(true)}
-                >
+                <Button size="sm" onClick={() => onToggleNewSwarmForm(true)}>
                   <Plus />
-                  新建蜂群
+                  新建任务
                 </Button>
               )}
+              <p className="text-[11px] text-muted-foreground">
+                {BACKGROUND_HINT}
+              </p>
             </>
           )}
         </div>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-[272px_1fr]">
+        <div className="grid min-h-0 flex-1 grid-cols-[248px_1fr]">
           {/* Left Rail */}
           <div className="flex min-h-0 flex-col border-r bg-muted/10">
-            <div className="flex items-center justify-between border-b px-2.5 py-2">
+            <div className="flex items-center justify-between px-3 pb-1 pt-2.5">
               <span className="text-xs font-medium text-muted-foreground">
-                蜂群列表
+                协作任务
               </span>
               <Button
-                variant={showNewSwarmForm ? "secondary" : "outline"}
+                variant={showNewSwarmForm ? "secondary" : "ghost"}
                 size="sm"
                 className="h-7 px-2 text-xs"
                 onClick={() => onToggleNewSwarmForm(!showNewSwarmForm)}
               >
                 <Plus className="size-3.5" />
-                新建蜂群
+                新建
               </Button>
             </div>
 
             {showNewSwarmForm && (
-              <div className="border-b p-2">
+              <div className="px-2 pb-2">
                 <NewSwarmFormCard
                   draft={newSwarmDraft}
                   creating={creatingSwarm}
@@ -1794,7 +1901,7 @@ export function CollaborationConsoleView({
             )}
 
             <ScrollArea className="min-h-0 flex-1">
-              <div className="flex flex-col gap-1 p-2">
+              <div className="flex flex-col gap-0.5 p-2 pt-1">
                 {swarms.map((swarm) => (
                   <SwarmListItem
                     key={swarm.id}
@@ -1808,18 +1915,15 @@ export function CollaborationConsoleView({
                 ))}
 
                 {legacyFlows.length > 0 && (
-                  <details className="mt-3 rounded-md border bg-background/60">
-                    <summary className="flex cursor-pointer select-none items-center gap-1.5 px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground">
-                      <ChevronRight className="size-3.5 shrink-0" />
-                      <span>历史 V1 流程</span>
-                      <Badge
-                        variant="outline"
-                        className="ml-auto font-mono text-[11px]"
-                      >
+                  <details className="group/legacy mt-3">
+                    <summary className="flex cursor-pointer select-none items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent/50 hover:text-foreground">
+                      <ChevronRight className="size-3.5 shrink-0 transition-transform group-open/legacy:rotate-90" />
+                      <span>旧版协同记录</span>
+                      <span className="ml-auto tabular-nums">
                         {legacyFlows.length}
-                      </Badge>
+                      </span>
                     </summary>
-                    <div className="flex flex-col gap-0.5 border-t p-1.5">
+                    <div className="flex flex-col gap-0.5 pt-1">
                       {legacyFlows.map((flow) => (
                         <button
                           key={flow.id}
@@ -1833,16 +1937,11 @@ export function CollaborationConsoleView({
                           )}
                           title={flow.userPrompt}
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-mono text-[11px]">
-                              {shortId(flow.id)}
-                            </span>
-                            <span className="ml-auto text-[11px]">
-                              {flow.steps.length} 步
-                            </span>
-                          </div>
-                          <div className="mt-0.5 line-clamp-1">
+                          <div className="line-clamp-1">
                             {flow.userPrompt || "（无描述）"}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-muted-foreground">
+                            {flow.steps.length} 步
                           </div>
                         </button>
                       ))}
@@ -1851,6 +1950,10 @@ export function CollaborationConsoleView({
                 )}
               </div>
             </ScrollArea>
+
+            <p className="border-t px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+              {BACKGROUND_HINT}
+            </p>
           </div>
 
           {/* Main Workspace */}
@@ -1899,7 +2002,7 @@ export function CollaborationConsoleView({
               />
             ) : (
               <div className="grid flex-1 place-items-center text-sm text-muted-foreground">
-                请在左侧选择一个蜂群
+                在左侧选择一个任务
               </div>
             )}
           </div>
@@ -1925,28 +2028,27 @@ function NewSwarmFormCard({
   const canSubmit = Boolean(draft.title.trim() && draft.goal.trim()) && !creating
   return (
     <div className="space-y-2.5 rounded-lg border bg-card p-3">
-      <div className="text-xs font-medium">新建蜂群</div>
       <div className="space-y-1">
         <Label htmlFor="swarm-new-title" className="text-[11px] text-muted-foreground">
-          标题
+          任务名称
         </Label>
         <Input
           id="swarm-new-title"
           value={draft.title}
           onChange={(e) => onChange({ title: e.target.value })}
-          placeholder="例如：架构评审与重构"
+          placeholder="例如：重构设置页"
           className="h-8 text-xs"
         />
       </div>
       <div className="space-y-1">
         <Label htmlFor="swarm-new-goal" className="text-[11px] text-muted-foreground">
-          目标
+          要完成什么
         </Label>
         <Textarea
           id="swarm-new-goal"
           value={draft.goal}
           onChange={(e) => onChange({ goal: e.target.value })}
-          placeholder="说明多 Agent 需要协同完成的目标与边界"
+          placeholder="写清楚目标、范围和怎样算完成"
           className="min-h-16 text-xs"
         />
       </div>
@@ -1976,6 +2078,20 @@ function NewSwarmFormCard({
   )
 }
 
+function swarmProgressText(
+  swarm: SwarmSession,
+  triage: SwarmTriageCounts
+): { text: string; tone: "warn" | "active" | "muted" } {
+  if (triage.needsYou > 0) {
+    return { text: `等你处理 ${triage.needsYou} 项`, tone: "warn" }
+  }
+  if (triage.working > 0) {
+    return { text: `${triage.working} 位助手工作中`, tone: "active" }
+  }
+  const meta = SWARM_STATUS_LABELS[swarm.status]
+  return { text: meta?.label ?? "空闲", tone: "muted" }
+}
+
 function SwarmListItem({
   swarm,
   active,
@@ -1994,57 +2110,43 @@ function SwarmListItem({
   const isCurrent =
     Boolean(currentSession && swarm.claudeSessionId && swarm.claudeSessionId === currentSession)
   const swarmTriage = computeSwarmTriage([swarm])
+  const progress = swarmProgressText(swarm, swarmTriage)
 
   return (
     <div
       className={cn(
-        "group relative rounded-md border transition-colors",
-        active
-          ? "border-border bg-accent text-accent-foreground"
-          : "border-transparent hover:bg-accent/50"
+        "group relative rounded-md transition-colors",
+        active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
       )}
     >
       <button
         type="button"
         onClick={onSelect}
-        className="w-full px-2.5 py-2 text-left text-xs"
+        className="w-full rounded-md px-2.5 py-2 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         title={swarm.goal}
       >
-        <div className="flex items-center gap-1.5 pr-6">
+        <div className="flex items-center gap-2 pr-6">
           <span
             className={cn(
               "size-2 shrink-0 rounded-full",
-              swarmTriage.needsYou > 0
+              progress.tone === "warn"
                 ? "bg-warn animate-pulse"
-                : swarmTriage.working > 0
+                : progress.tone === "active"
                   ? "bg-primary animate-pulse"
                   : "bg-muted-foreground/40"
             )}
           />
           <span className="truncate font-medium text-foreground">
-            {swarm.title || shortId(swarm.id)}
+            {swarm.title || "未命名任务"}
           </span>
-          {isCurrent && (
-            <Badge variant="primary" className="ml-auto font-sans text-[11px]">
-              当前
-            </Badge>
-          )}
         </div>
-        <div className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
-          {swarm.goal || "（无目标描述）"}
-        </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-          <span>{swarm.workers.length} Agent</span>
+        <div className="mt-1 flex items-center gap-1.5 pl-4 text-[11px] text-muted-foreground">
+          <span className={cn(progress.tone === "warn" && "font-medium text-warn")}>
+            {progress.text}
+          </span>
           <span>·</span>
-          <span>{swarm.board.length} 消息</span>
-          {swarmTriage.needsYou > 0 && (
-            <Badge
-              variant="warn"
-              className="ml-auto font-sans text-[11px] ring-1 ring-warn/40"
-            >
-              待处理 {swarmTriage.needsYou}
-            </Badge>
-          )}
+          <span className="tabular-nums">{swarm.workers.length} 位助手</span>
+          {isCurrent && <span className="ml-auto text-primary">当前会话</span>}
         </div>
       </button>
       <Button
@@ -2056,8 +2158,8 @@ function SwarmListItem({
           e.stopPropagation()
           onDelete()
         }}
-        aria-label={`删除蜂群 ${swarm.title}`}
-        title="删除蜂群"
+        aria-label={`删除任务 ${swarm.title}`}
+        title="删除任务"
         className="absolute right-1 top-1.5 size-6 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
       >
         {deleting ? (
@@ -2168,55 +2270,85 @@ function SwarmWorkspace({
     label: swarm.status,
     variant: "outline" as BadgeVariant
   }
+  const activeWorkerName =
+    sortedWorkers.find((w) => w.name === selectedWorkerName)?.name ??
+    sortedWorkers[0]?.name ??
+    null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Compact Swarm Header */}
-      <div className="border-b px-4 py-3">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0 flex-1 space-y-1">
+      {/* 任务头：标题、目标、参与助手 */}
+      <div className="border-b px-5 pb-3 pt-4">
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="truncate text-sm font-semibold">{swarm.title}</h3>
+              <h3 className="truncate text-base font-semibold">{swarm.title}</h3>
               <Badge variant={swarmStatusMeta.variant} className="font-sans">
                 {swarmStatusMeta.label}
               </Badge>
-              <code className="font-mono text-[11px] text-muted-foreground">
-                {shortId(swarm.id)}
-              </code>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-5"
-                onClick={() => copyText(swarm.id, "蜂群 ID")}
-                aria-label="复制蜂群 ID"
-                title="复制蜂群 ID"
-              >
-                <Copy className="size-3" />
-              </Button>
             </div>
-            {swarm.goal && (
-              <p className="line-clamp-2 text-xs text-muted-foreground">
-                {swarm.goal}
-              </p>
-            )}
+            {swarm.goal && <ExpandableText text={swarm.goal} className="mt-1" />}
           </div>
+          <Button
+            type="button"
+            variant={showAddWorkerForm ? "secondary" : "outline"}
+            size="sm"
+            className="h-7 shrink-0 px-2.5 text-xs"
+            onClick={() => onToggleAddWorkerForm(!showAddWorkerForm)}
+          >
+            <Plus className="size-3.5" />
+            添加助手
+          </Button>
+        </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="hidden text-[11px] text-muted-foreground tabular-nums lg:inline">
-              并发上限 {swarm.maxWorkers} · 最多 {swarm.maxChallengeRounds} 轮质询
+        <div
+          className="mt-3 flex flex-wrap items-center gap-1.5"
+          role="tablist"
+          aria-label="参与的助手"
+        >
+          {sortedWorkers.length === 0 ? (
+            <span className="text-xs text-muted-foreground">
+              还没有助手加入。
             </span>
-            <Button
-              type="button"
-              variant={showAddWorkerForm ? "secondary" : "outline"}
-              size="sm"
-              className="h-7 px-2.5 text-xs"
-              onClick={() => onToggleAddWorkerForm(!showAddWorkerForm)}
-            >
-              <Plus className="size-3.5" />
-              添加 Agent
-            </Button>
-          </div>
+          ) : (
+            sortedWorkers.map((worker) => {
+              const pendingCount = swarm.pendingPermissions.filter(
+                (p) => p.workerName === worker.name
+              ).length
+              const statusMeta = workerEffectiveStatus(worker, pendingCount)
+              const selected =
+                activeTab === "workers" && worker.name === activeWorkerName
+              return (
+                <button
+                  key={worker.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => {
+                    onSelectWorker(worker.name)
+                    onTabChange("workers")
+                  }}
+                  title={`${worker.role || "助手"} · ${statusMeta.label}`}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-1 pr-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                    selected
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-border bg-background text-foreground hover:bg-accent/60"
+                  )}
+                >
+                  <WorkerAvatar name={worker.name} size="sm" />
+                  <span className="font-medium">{worker.name}</span>
+                  <span className="text-muted-foreground">
+                    {providerDisplayName(worker.provider, customLabels)}
+                  </span>
+                  <span
+                    className={cn("size-1.5 shrink-0 rounded-full", statusMeta.dotClass)}
+                    aria-label={statusMeta.label}
+                  />
+                </button>
+              )
+            })
+          )}
         </div>
 
         {showAddWorkerForm && (
@@ -2233,42 +2365,33 @@ function SwarmWorkspace({
         )}
       </div>
 
-      {/* 3 Main Tabs */}
       <Tabs
         value={activeTab}
         onValueChange={(v) => onTabChange(v as SwarmConsoleTab)}
         className="flex min-h-0 flex-1 flex-col gap-0"
       >
-        <div className="flex items-center justify-between border-b px-4 py-1.5">
+        <div className="border-b px-5 py-1.5">
           <TabsList>
             <TabsTrigger value="board" className="text-xs">
               <MessageSquare className="size-3.5" />
-              <span>讨论板</span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {sortedBoard.length}
-              </span>
+              <span>讨论</span>
+              <TabCount value={sortedBoard.length} />
             </TabsTrigger>
             <TabsTrigger value="workers" className="text-xs">
               <Users className="size-3.5" />
-              <span>Agent 工作台</span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {sortedWorkers.length}
-              </span>
+              <span>助手详情</span>
               {swarmTriage.needsYou > 0 && (
                 <span className="size-1.5 rounded-full bg-warn" />
               )}
             </TabsTrigger>
             <TabsTrigger value="changes" className="text-xs">
               <FileDiff className="size-3.5" />
-              <span>变更与验证</span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {totalChangedFiles + swarm.verifications.length}
-              </span>
+              <span>改动与检查</span>
+              <TabCount value={totalChangedFiles} />
             </TabsTrigger>
           </TabsList>
         </div>
 
-        {/* Tab 1: Shared Board Timeline */}
         <TabsContent
           value="board"
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -2289,7 +2412,6 @@ function SwarmWorkspace({
           />
         </TabsContent>
 
-        {/* Tab 2: Zero-Shift Worker Workbench */}
         <TabsContent
           value="workers"
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -2303,7 +2425,6 @@ function SwarmWorkspace({
             challengeMode={workerChallengeMode}
             sendingMessage={sendingWorkerMessage}
             busyActions={busyActions}
-            onSelectWorker={onSelectWorker}
             onOpenAddWorker={() => onToggleAddWorkerForm(true)}
             onMessageDraftChange={onWorkerMessageDraftChange}
             onChallengeModeChange={onWorkerChallengeModeChange}
@@ -2316,7 +2437,6 @@ function SwarmWorkspace({
           />
         </TabsContent>
 
-        {/* Tab 3: Changes, Diffs & Verification */}
         <TabsContent
           value="changes"
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -2334,6 +2454,75 @@ function SwarmWorkspace({
           />
         </TabsContent>
       </Tabs>
+    </div>
+  )
+}
+
+function TabCount({ value }: { value: number }) {
+  if (value <= 0) return null
+  return (
+    <span className="text-[11px] tabular-nums text-muted-foreground">
+      {value}
+    </span>
+  )
+}
+
+/** 名字首字母头像；颜色只区分「协调者 / 你 / 助手」三类，不做彩虹色。 */
+function WorkerAvatar({
+  name,
+  kind = "worker",
+  size = "md"
+}: {
+  name: string
+  kind?: "coordinator" | "user" | "worker"
+  size?: "sm" | "md"
+}) {
+  const initial =
+    kind === "coordinator" ? "协" : kind === "user" ? "你" : (name.trim()[0] ?? "?").toUpperCase()
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "grid shrink-0 place-items-center rounded-full font-medium",
+        size === "sm" ? "size-5 text-[10px]" : "size-7 text-xs",
+        kind === "coordinator"
+          ? "bg-primary/15 text-primary"
+          : kind === "user"
+            ? "bg-secondary text-secondary-foreground ring-1 ring-border"
+            : "bg-muted text-foreground"
+      )}
+    >
+      {initial}
+    </span>
+  )
+}
+
+/** 长文本默认收起，避免协调者的长指令把整屏撑满。 */
+function ExpandableText({
+  text,
+  className,
+  limit = 120
+}: {
+  text: string
+  className?: string
+  limit?: number
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const long = text.length > limit
+  return (
+    <div className={cn("text-xs leading-relaxed text-muted-foreground", className)}>
+      <p className={cn("whitespace-pre-wrap", long && !expanded && "line-clamp-2")}>
+        {text}
+      </p>
+      {long && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-0.5 text-[11px] text-foreground/70 underline-offset-2 hover:text-foreground hover:underline"
+        >
+          {expanded ? "收起" : "展开"}
+        </button>
+      )}
     </div>
   )
 }
@@ -2360,19 +2549,19 @@ function AddWorkerFormCard({
       <div className="grid gap-2.5 sm:grid-cols-3">
         <div className="space-y-1">
           <Label htmlFor="worker-add-name" className="text-[11px] text-muted-foreground">
-            名称（用于 @提及）
+            称呼
           </Label>
           <Input
             id="worker-add-name"
             value={draft.name}
             onChange={(e) => onChange({ name: e.target.value })}
-            placeholder="例如 architect / coder"
-            className="h-8 font-mono text-xs"
+            placeholder="例如 reviewer"
+            className="h-8 text-xs"
           />
         </div>
         <div className="space-y-1">
           <Label htmlFor="worker-add-provider" className="text-[11px] text-muted-foreground">
-            Provider
+            使用哪个助手
           </Label>
           <Select
             id="worker-add-provider"
@@ -2384,81 +2573,88 @@ function AddWorkerFormCard({
         </div>
         <div className="space-y-1">
           <Label htmlFor="worker-add-role" className="text-[11px] text-muted-foreground">
-            角色
+            负责什么
           </Label>
           <Input
             id="worker-add-role"
             value={draft.role}
             onChange={(e) => onChange({ role: e.target.value })}
-            placeholder="例如 架构评审 / 代码实现"
+            placeholder="例如 代码评审"
             className="h-8 text-xs"
           />
         </div>
       </div>
-
-      <div className="grid gap-2.5 sm:grid-cols-2">
-        <div className="space-y-1">
-          <Label htmlFor="worker-add-workspace" className="text-[11px] text-muted-foreground">
-            工作区模式
-          </Label>
-          <Select
-            id="worker-add-workspace"
-            value={draft.workspaceMode}
-            onChange={(e) =>
-              onChange({
-                workspaceMode: e.target.value as CollabWorkspaceMode
-              })
-            }
-            options={[
-              { value: "inherit", label: "共享工作区 (inherit)" },
-              { value: "worktree", label: "独立 Git Worktree (worktree)" }
-            ]}
-            className="h-8 text-xs"
-          />
-        </div>
-
-        <div className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5">
-          <div>
-            <div className="text-xs font-medium">允许写入</div>
-            <div className="text-[11px] text-muted-foreground">
-              关闭则限制为只读分析与评审
-            </div>
-          </div>
-          <Switch
-            checked={draft.writeAllowed}
-            onCheckedChange={(writeAllowed) => onChange({ writeAllowed })}
-            aria-label="允许写入"
-          />
-        </div>
-      </div>
-
-      {draft.writeAllowed && (
-        <div className="space-y-1">
-          <Label htmlFor="worker-add-paths" className="text-[11px] text-muted-foreground">
-            允许路径（逗号或换行分隔，留空则不限具体子目录）
-          </Label>
-          <Input
-            id="worker-add-paths"
-            value={draft.allowedPathsText}
-            onChange={(e) => onChange({ allowedPathsText: e.target.value })}
-            placeholder="例如 src/components, src/lib"
-            className="h-8 font-mono text-xs"
-          />
-        </div>
-      )}
 
       <div className="space-y-1">
         <Label htmlFor="worker-add-brief" className="text-[11px] text-muted-foreground">
-          初始任务指令（Brief）
+          要它做的事
         </Label>
         <Textarea
           id="worker-add-brief"
           value={draft.brief}
           onChange={(e) => onChange({ brief: e.target.value })}
-          placeholder="明确该 Agent 负责的范围、约束条件与完成标准…"
+          placeholder="说明具体任务、限制和怎样算完成"
           className="min-h-16 text-xs"
         />
       </div>
+
+      <details className="group/more">
+        <summary className="inline-flex cursor-pointer select-none items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground">
+          <ChevronRight className="size-3 transition-transform group-open/more:rotate-90" />
+          更多选项
+          <span className="text-muted-foreground/80">
+            （{draft.writeAllowed ? "可以改文件" : "只读"} ·{" "}
+            {draft.workspaceMode === "worktree" ? "独立副本" : "共享目录"}）
+          </span>
+        </summary>
+        <div className="mt-2 grid gap-2.5 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label htmlFor="worker-add-workspace" className="text-[11px] text-muted-foreground">
+              工作目录
+            </Label>
+            <Select
+              id="worker-add-workspace"
+              value={draft.workspaceMode}
+              onChange={(e) =>
+                onChange({
+                  workspaceMode: e.target.value as CollabWorkspaceMode
+                })
+              }
+              options={[
+                { value: "inherit", label: "共享项目目录" },
+                { value: "worktree", label: "独立副本（Git Worktree）" }
+              ]}
+              className="h-8 text-xs"
+            />
+          </div>
+
+          <div className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5">
+            <Label htmlFor="worker-add-write" className="text-xs">
+              允许修改文件
+            </Label>
+            <Switch
+              id="worker-add-write"
+              checked={draft.writeAllowed}
+              onCheckedChange={(writeAllowed) => onChange({ writeAllowed })}
+            />
+          </div>
+
+          {draft.writeAllowed && (
+            <div className="space-y-1 sm:col-span-2">
+              <Label htmlFor="worker-add-paths" className="text-[11px] text-muted-foreground">
+                只允许修改这些目录（逗号分隔，留空不限制）
+              </Label>
+              <Input
+                id="worker-add-paths"
+                value={draft.allowedPathsText}
+                onChange={(e) => onChange({ allowedPathsText: e.target.value })}
+                placeholder="例如 src/components, src/lib"
+                className="h-8 font-mono text-xs"
+              />
+            </div>
+          )}
+        </div>
+      </details>
 
       <div className="flex items-center justify-end gap-2">
         <Button
@@ -2481,9 +2677,9 @@ function AddWorkerFormCard({
           {adding ? (
             <Loader2 className="size-3.5 animate-spin" />
           ) : (
-            <Sparkles className="size-3.5" />
+            <Plus className="size-3.5" />
           )}
-          添加并启动
+          添加并开始
         </Button>
       </div>
     </div>
@@ -2511,24 +2707,30 @@ function BoardTabView({
   onPost: () => void
   onJumpToWorker: (workerName: string) => void
 }) {
-  const workerNameSet = useMemo(
-    () => new Set(workers.map((w) => w.name.toLowerCase())),
+  const workersByName = useMemo(
+    () => new Map(workers.map((w) => [w.name.toLowerCase(), w])),
     [workers]
   )
+  const boardBySeq = useMemo(
+    () => new Map(board.map((m) => [m.seq, m])),
+    [board]
+  )
+  const replyTarget =
+    draft.replyToSeq !== null ? (boardBySeq.get(draft.replyToSeq) ?? null) : null
 
-  const insertToken = (token: string) => {
+  const insertMention = (name: string) => {
     const cur = draft.text
     const spacer = cur.length > 0 && !/\s$/.test(cur) ? " " : ""
-    onDraftChange({ text: `${cur}${spacer}${token} ` })
+    onDraftChange({ text: `${cur}${spacer}@${name} ` })
   }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-3 p-4">
+        <div className="mx-auto max-w-3xl px-5 py-2">
           {board.length === 0 ? (
-            <div className="rounded-lg border bg-muted/20 p-6 text-center text-xs text-muted-foreground">
-              讨论板暂无消息；可在下方直接向蜂群发消息，或等待协调者与 Agent 同步进展。
+            <div className="py-12 text-center text-xs text-muted-foreground">
+              还没有讨论。助手们的进展和结论会出现在这里，你也可以在下方留言。
             </div>
           ) : (
             board.map((msg) => (
@@ -2537,7 +2739,12 @@ function BoardTabView({
                 message={msg}
                 cwd={swarm.cwd}
                 customLabels={customLabels}
-                workerNameSet={workerNameSet}
+                workersByName={workersByName}
+                replyTo={
+                  msg.replyToSeq != null
+                    ? (boardBySeq.get(msg.replyToSeq) ?? null)
+                    : null
+                }
                 onReply={() => onDraftChange({ replyToSeq: msg.seq })}
                 onJumpToWorker={onJumpToWorker}
               />
@@ -2546,104 +2753,104 @@ function BoardTabView({
         </div>
       </ScrollArea>
 
-      {/* Bottom Direct User Message Box */}
-      <div className="space-y-2 border-t bg-muted/10 p-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {draft.replyToSeq !== null && (
-            <Badge variant="primary" className="gap-1 font-sans text-[11px]">
+      <div className="border-t px-5 py-3">
+        <div className="mx-auto max-w-3xl space-y-2">
+          {replyTarget && (
+            <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <Reply className="size-3" />
-              回复 #{draft.replyToSeq}
+              <span>
+                回复 {boardAuthorName(replyTarget.author)}：
+                <span className="text-foreground/80">
+                  {previewText(replyTarget.text, 40)}
+                </span>
+              </span>
               <button
                 type="button"
                 onClick={() => onDraftChange({ replyToSeq: null })}
                 aria-label="取消回复"
-                className="ml-0.5 hover:opacity-75"
+                className="ml-0.5 rounded p-0.5 hover:bg-accent hover:text-foreground"
               >
                 <X className="size-3" />
               </button>
-            </Badge>
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => insertToken("@all")}
-            className="rounded-md border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
-          >
-            @all
-          </button>
-          {workers.map((w) => (
-            <button
-              key={w.id}
-              type="button"
-              onClick={() => insertToken(`@${w.name}`)}
-              className="rounded-md border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
-            >
-              @{w.name}
-            </button>
-          ))}
-          <span className="mx-0.5 text-border">|</span>
-          {(["[DECISION]", "[CHALLENGE]", "[QUESTION]"] as const).map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => insertToken(tag)}
-              className="rounded-md border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
-            >
-              {tag}
-            </button>
-          ))}
-        </div>
-
-        <Textarea
-          value={draft.text}
-          onChange={(e) => onDraftChange({ text: e.target.value })}
-          onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              (e.ctrlKey || e.metaKey) &&
-              !e.nativeEvent.isComposing
-            ) {
-              e.preventDefault()
-              if (draft.text.trim() && !posting) onPost()
-            }
-          }}
-          placeholder="向讨论板发送消息，可使用 @name 提及指定 Agent（Ctrl+Enter 发送）…"
-          className="min-h-16 bg-background text-xs"
-        />
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Switch
-              id="board-wake-mentions"
-              checked={draft.wakeMentions}
-              onCheckedChange={(wakeMentions) =>
-                onDraftChange({ wakeMentions })
+          <Textarea
+            value={draft.text}
+            onChange={(e) => onDraftChange({ text: e.target.value })}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.ctrlKey || e.metaKey) &&
+                !e.nativeEvent.isComposing
+              ) {
+                e.preventDefault()
+                if (draft.text.trim() && !posting) onPost()
               }
-            />
-            <Label
-              htmlFor="board-wake-mentions"
-              className="cursor-pointer text-xs text-muted-foreground"
-            >
-              唤醒被 @ 的 Agent
-            </Label>
+            }}
+            placeholder="给助手们留言，用 @称呼 点名某一位（Ctrl+Enter 发送）"
+            className="min-h-14 bg-background text-[13px]"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="mr-0.5 text-[11px] text-muted-foreground">点名</span>
+              <MentionChip label="所有人" onClick={() => insertMention("all")} />
+              {workers.map((w) => (
+                <MentionChip
+                  key={w.id}
+                  label={w.name}
+                  onClick={() => insertMention(w.name)}
+                />
+              ))}
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <Switch
+                  id="board-wake-mentions"
+                  checked={draft.wakeMentions}
+                  onCheckedChange={(wakeMentions) =>
+                    onDraftChange({ wakeMentions })
+                  }
+                />
+                <Label
+                  htmlFor="board-wake-mentions"
+                  className="cursor-pointer text-[11px] text-muted-foreground"
+                >
+                  立即通知被点名的助手
+                </Label>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                disabled={!draft.text.trim() || posting}
+                onClick={onPost}
+              >
+                {posting ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Send className="size-3.5" />
+                )}
+                发送
+              </Button>
+            </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 px-3 text-xs"
-            disabled={!draft.text.trim() || posting}
-            onClick={onPost}
-          >
-            {posting ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <Send className="size-3.5" />
-            )}
-            发送到讨论板
-          </Button>
         </div>
       </div>
     </div>
+  )
+}
+
+function MentionChip({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded-full border bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      @{label}
+    </button>
   )
 }
 
@@ -2651,125 +2858,175 @@ function BoardMessageCard({
   message,
   cwd,
   customLabels,
-  workerNameSet,
+  workersByName,
+  replyTo,
   onReply,
   onJumpToWorker
 }: {
   message: BoardMessage
   cwd: string
   customLabels: ReadonlyMap<string, string>
-  workerNameSet: ReadonlySet<string>
+  workersByName: ReadonlyMap<string, SwarmWorker>
+  replyTo: BoardMessage | null
   onReply: () => void
   onJumpToWorker: (workerName: string) => void
 }) {
-  const tags = useMemo(
-    () => parseBoardSemanticTags(message.text, message.tags),
+  const [expanded, setExpanded] = useState(false)
+  const kind = useMemo(
+    () => primaryMessageKind(parseBoardSemanticTags(message.text, message.tags)),
     [message.text, message.tags]
   )
-  const mentions = useMemo(
-    () => parseBoardMentions(message.text, message.mentions),
-    [message.text, message.mentions]
-  )
+  const recipients = useMemo(() => {
+    const rawMentions =
+      message.mentions.length > 0
+        ? parseBoardMentions("", message.mentions)
+        : parseBoardMentions(message.text)
+    return rawMentions.filter((m) => m !== message.author.toLowerCase())
+  }, [message.text, message.mentions, message.author])
+  const body = useMemo(() => {
+    if (recipients.length > 0) {
+      const stripped = stripSemanticTags(message.text, { stripMentions: true })
+      if (stripped) return stripped
+    }
+    return stripSemanticTags(message.text)
+  }, [message.text, recipients.length])
+  const isLong = body.length > LONG_MESSAGE_CHARS || body.split("\n").length > 8
 
-  const authorLabel =
+  const authorKind =
     message.author === "coordinator"
-      ? "协调者"
+      ? "coordinator"
       : message.author === "user"
-        ? "用户"
-        : message.author
-  const authorVariant: BadgeVariant =
-    message.author === "coordinator"
-      ? "primary"
-      : message.author === "user"
-        ? "secondary"
-        : "outline"
+        ? "user"
+        : "worker"
+  const worker = workersByName.get(message.author.toLowerCase())
+  const providerId = message.authorProvider ?? worker?.provider ?? null
+  const subtitle =
+    authorKind === "coordinator"
+      ? "Claude"
+      : authorKind === "user"
+        ? null
+        : [providerId ? providerDisplayName(providerId, customLabels) : null, worker?.role]
+            .filter(Boolean)
+            .join(" · ")
 
   return (
-    <article className="space-y-2 rounded-lg border bg-card p-3">
-      <header className="flex flex-wrap items-center gap-1.5 text-xs">
-        <Badge variant="outline" className="font-mono text-[11px]">
-          #{message.seq}
-        </Badge>
-        <Badge variant={authorVariant} className="font-sans text-[11px]">
-          {authorLabel}
-        </Badge>
-        {message.authorProvider && (
-          <Badge variant="secondary" className="font-sans text-[11px]">
-            {providerDisplayName(message.authorProvider, customLabels)}
-          </Badge>
-        )}
-        {tags.map((tag) => (
-          <Badge
-            key={tag}
-            variant={semanticTagVariant(tag)}
-            className="font-mono text-[11px]"
-          >
-            [{tag}]
-          </Badge>
-        ))}
-        {message.replyToSeq !== null && message.replyToSeq !== undefined && (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-            <Reply className="size-3" />
-            回复 #{message.replyToSeq}
-          </span>
-        )}
-
-        <div className="ml-auto flex items-center gap-1 text-[11px] text-muted-foreground">
-          <span title={formatTime(message.createdAt)}>
-            {formatShortTime(message.createdAt)}
-          </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-6"
-            onClick={onReply}
-            aria-label={`回复 #${message.seq}`}
-            title={`回复 #${message.seq}`}
-          >
-            <Reply className="size-3" />
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-6"
-            onClick={() => copyText(message.text, `消息 #${message.seq}`)}
-            aria-label={`复制消息 #${message.seq}`}
-            title="复制消息内容"
-          >
-            <Copy className="size-3" />
-          </Button>
-        </div>
-      </header>
-
-      {mentions.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1">
-          {mentions.map((mention) => {
-            const clickable = workerNameSet.has(mention)
-            return clickable ? (
-              <button
-                key={mention}
+    <article className="group flex gap-3 border-b py-3.5 last:border-b-0">
+      <WorkerAvatar name={message.author} kind={authorKind} />
+      <div className="min-w-0 flex-1">
+        <header className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          {authorKind === "worker" && worker ? (
+            <button
+              type="button"
+              onClick={() => onJumpToWorker(worker.name)}
+              className="text-[13px] font-medium hover:underline"
+            >
+              {message.author}
+            </button>
+          ) : (
+            <span className="text-[13px] font-medium">
+              {boardAuthorName(message.author)}
+            </span>
+          )}
+          {subtitle && (
+            <span className="text-[11px] text-muted-foreground">{subtitle}</span>
+          )}
+          {kind && (
+            <Badge variant={kind.variant} className="font-sans text-[11px]">
+              {kind.label}
+            </Badge>
+          )}
+          <div className="ml-auto flex items-center gap-0.5 text-[11px] text-muted-foreground">
+            <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+              <Button
                 type="button"
-                onClick={() => onJumpToWorker(mention)}
-                className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary transition-colors hover:bg-primary/20"
+                variant="ghost"
+                size="icon"
+                className="size-6"
+                onClick={onReply}
+                aria-label="回复这条消息"
+                title="回复"
               >
-                @{mention}
-              </button>
-            ) : (
-              <span
-                key={mention}
-                className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary"
+                <Reply className="size-3" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-6"
+                onClick={() => copyText(message.text, "消息")}
+                aria-label="复制这条消息"
+                title="复制"
               >
-                @{mention}
-              </span>
-            )
-          })}
-        </div>
-      )}
+                <Copy className="size-3" />
+              </Button>
+            </div>
+            <time
+              className="tabular-nums"
+              dateTime={message.createdAt}
+              title={formatTime(message.createdAt)}
+            >
+              {formatClockTime(message.createdAt)}
+            </time>
+          </div>
+        </header>
 
-      <div className="text-xs leading-relaxed">
-        <AssistantMarkdown text={message.text} cwd={cwd} variant="activity" />
+        {(replyTo || recipients.length > 0) && (
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
+            {replyTo && (
+              <span className="inline-flex items-center gap-1">
+                <Reply className="size-3" />
+                回复 {boardAuthorName(replyTo.author)}
+              </span>
+            )}
+            {recipients.length > 0 && (
+              <span>
+                发给{" "}
+                {recipients.map((name, idx) => {
+                  const target = workersByName.get(name)
+                  return (
+                    <span key={name}>
+                      {idx > 0 && "、"}
+                      {target ? (
+                        <button
+                          type="button"
+                          onClick={() => onJumpToWorker(target.name)}
+                          className="text-foreground/80 hover:text-primary hover:underline"
+                        >
+                          {target.name}
+                        </button>
+                      ) : (
+                        <span className="text-foreground/80">
+                          {boardAuthorName(name)}
+                        </span>
+                      )}
+                    </span>
+                  )
+                })}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div
+          className={cn(
+            "relative mt-1.5 text-[13px] leading-relaxed",
+            isLong && !expanded && "max-h-40 overflow-hidden"
+          )}
+        >
+          <AssistantMarkdown text={body} cwd={cwd} variant="activity" />
+          {isLong && !expanded && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-background to-transparent" />
+          )}
+        </div>
+        {isLong && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="mt-1 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          >
+            {expanded ? "收起" : "展开全文"}
+          </button>
+        )}
       </div>
     </article>
   )
@@ -2784,7 +3041,6 @@ function WorkerWorkbenchTabView({
   challengeMode,
   sendingMessage,
   busyActions,
-  onSelectWorker,
   onOpenAddWorker,
   onMessageDraftChange,
   onChallengeModeChange,
@@ -2803,7 +3059,6 @@ function WorkerWorkbenchTabView({
   challengeMode: boolean
   sendingMessage: boolean
   busyActions: ReadonlySet<string>
-  onSelectWorker: (workerName: string) => void
   onOpenAddWorker: () => void
   onMessageDraftChange: (text: string) => void
   onChallengeModeChange: (challenge: boolean) => void
@@ -2828,11 +3083,11 @@ function WorkerWorkbenchTabView({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-xs text-muted-foreground">
-          此蜂群还没有 Agent；等待协调者添加，或手动添加一个 Agent 开始协作。
+          还没有助手加入。Claude 会按需邀请，你也可以手动添加。
         </p>
         <Button type="button" size="sm" variant="outline" onClick={onOpenAddWorker}>
           <Plus className="size-3.5" />
-          添加 Agent
+          添加助手
         </Button>
       </div>
     )
@@ -2843,6 +3098,7 @@ function WorkerWorkbenchTabView({
   const workerPermissions = swarm.pendingPermissions.filter(
     (p) => p.workerName === activeWorker.name
   )
+  const statusMeta = workerEffectiveStatus(activeWorker, workerPermissions.length)
 
   const canCancel =
     activeWorker.status === "working" ||
@@ -2852,153 +3108,102 @@ function WorkerWorkbenchTabView({
   const canceling = busyActions.has(`cancel:${swarm.id}:${activeWorker.name}`)
   const closing = busyActions.has(`close:${swarm.id}:${activeWorker.name}`)
   const openingLogin = busyActions.has(`login:${activeWorker.provider}`)
+  const providerName = providerDisplayName(activeWorker.provider, customLabels)
+
+  const facts: string[] = [
+    activeWorker.workspaceMode === "worktree"
+      ? `独立副本 · ${activeWorker.worktreeBranch ?? "未建分支"}`
+      : "共享项目目录",
+    activeWorker.writeAllowed ? "可以修改文件" : "只读",
+    permissionPolicyDisplayName(activeWorker.permissionPolicy)
+  ]
+  if (activeWorker.challengeRound > 0) {
+    facts.push(`质疑第 ${activeWorker.challengeRound}/${swarm.maxChallengeRounds} 轮`)
+  }
+  if (activeWorker.usage) {
+    facts.push(
+      activeWorker.usage.contextSize
+        ? `上下文 ${formatCompactTokens(activeWorker.usage.usedTokens)} / ${formatCompactTokens(activeWorker.usage.contextSize)}`
+        : `上下文 ${formatCompactTokens(activeWorker.usage.usedTokens)}`
+    )
+  }
+
+  const visibleEntries = activeWorker.entries.filter(isVisibleWorkerEntry)
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Zero-Shift Horizontal Worker Tab Bar (strictly sorted by createdAt, id) */}
-      <div
-        className="flex items-center gap-1.5 overflow-x-auto border-b bg-muted/15 px-4 py-2"
-        role="tablist"
-        aria-label="蜂群 Agent 列表"
-      >
-        {workers.map((worker) => {
-          const pendingCount = swarm.pendingPermissions.filter(
-            (p) => p.workerName === worker.name
-          ).length
-          const statusMeta = workerEffectiveStatus(worker, pendingCount)
-          const selected = worker.name === activeWorker.name
-          return (
-            <button
-              key={worker.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              onClick={() => onSelectWorker(worker.name)}
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-                selected
-                  ? "border-primary/40 bg-background text-foreground shadow-xs"
-                  : "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-              )}
-            >
-              <span
-                className={cn("size-2 shrink-0 rounded-full", statusMeta.dotClass)}
-              />
-              <span className="font-mono font-medium">{worker.name}</span>
-              <Badge variant="secondary" className="font-sans text-[11px]">
-                {providerDisplayName(worker.provider, customLabels)}
-              </Badge>
-              <Badge
-                variant={statusMeta.badgeVariant}
-                className="font-sans text-[11px]"
-              >
-                {pendingCount > 0 ? `待审批 ${pendingCount}` : statusMeta.label}
-              </Badge>
-            </button>
-          )
-        })}
-      </div>
+      {/* 这位助手是谁、在用什么、能做什么 */}
+      <div className="flex flex-wrap items-start gap-3 border-b px-5 py-3">
+        <WorkerAvatar name={activeWorker.name} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">{activeWorker.name}</span>
+            <Badge variant={statusMeta.badgeVariant} className="font-sans text-[11px]">
+              {workerPermissions.length > 0
+                ? `等你批准 ${workerPermissions.length}`
+                : statusMeta.label}
+            </Badge>
+          </div>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {providerName}
+            {activeWorker.role && ` · ${activeWorker.role}`}
+          </p>
+          <p className="mt-1 text-[11px] text-muted-foreground" title={activeWorker.cwd}>
+            {facts.join(" · ")}
+          </p>
+        </div>
 
-      {/* Fixed-Slot Metadata Bar (Zero-Shift Grid) */}
-      <div className="grid grid-cols-2 gap-x-4 gap-y-2 border-b bg-muted/10 px-4 py-2.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
-        <MetadataSlot
-          label="Provider / 协议"
-          value={`${providerDisplayName(activeWorker.provider, customLabels)} · ${protocolDisplayName(activeWorker.protocol)}`}
-        />
-        <MetadataSlot
-          label="工作区"
-          value={
-            activeWorker.workspaceMode === "worktree"
-              ? `Worktree: ${activeWorker.worktreeBranch ?? "detached"}`
-              : "共享目录"
-          }
-          mono={activeWorker.workspaceMode === "worktree"}
-        />
-        <MetadataSlot
-          label="质询轮次"
-          value={`第 ${activeWorker.challengeRound} / ${swarm.maxChallengeRounds} 轮`}
-          mono
-        />
-        <MetadataSlot
-          label="Token 用量"
-          value={
-            activeWorker.usage
-              ? activeWorker.usage.contextSize
-                ? `${formatCompactTokens(activeWorker.usage.usedTokens)} / ${formatCompactTokens(activeWorker.usage.contextSize)}`
-                : formatCompactTokens(activeWorker.usage.usedTokens)
-              : "—"
-          }
-          mono
-        />
-        <MetadataSlot
-          label="权限策略"
-          value={`${permissionPolicyDisplayName(activeWorker.permissionPolicy)} · ${activeWorker.writeAllowed ? "可写" : "只读"}`}
-        />
-        <MetadataSlot label="角色" value={activeWorker.role || "—"} />
-      </div>
-
-      {/* Action & ACP Config Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {activeWorker.configOptions.map((opt) => {
             const configBusy = busyActions.has(
               `config:${swarm.id}:${activeWorker.name}:${opt.id}`
             )
             return (
-              <div key={opt.id} className="flex items-center gap-1.5">
-                <Label className="text-[11px] text-muted-foreground">
-                  {opt.name}
-                </Label>
-                <Select
-                  value={opt.currentValue}
-                  disabled={configBusy || activeWorker.status === "closed"}
-                  aria-label={`${activeWorker.name} ${opt.name}`}
-                  onChange={(e) =>
-                    onSetWorkerConfig(
-                      swarm.id,
-                      activeWorker.name,
-                      opt.id,
-                      e.target.value
-                    )
-                  }
-                  options={opt.options.map((choice) => ({
-                    value: choice.value,
-                    label: choice.name
-                  }))}
-                  triggerClassName="w-auto min-w-[120px]"
-                  className="h-7 text-xs"
-                />
-              </div>
+              <Select
+                key={opt.id}
+                value={opt.currentValue}
+                disabled={configBusy || activeWorker.status === "closed"}
+                aria-label={`${activeWorker.name} ${opt.name}`}
+                title={opt.name}
+                onChange={(e) =>
+                  onSetWorkerConfig(
+                    swarm.id,
+                    activeWorker.name,
+                    opt.id,
+                    e.target.value
+                  )
+                }
+                options={opt.options.map((choice) => ({
+                  value: choice.value,
+                  label: choice.name
+                }))}
+                triggerClassName="w-auto min-w-[120px]"
+                className="h-7 text-xs"
+              />
             )
           })}
-          {activeWorker.configOptions.length === 0 && (
-            <span className="font-mono text-[11px] text-muted-foreground" title={activeWorker.cwd}>
-              cwd: {activeWorker.cwd}
-            </span>
+          {canCancel && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={canceling}
+              onClick={() => onCancelWorker(swarm.id, activeWorker.name)}
+            >
+              {canceling ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Ban className="size-3.5" />
+              )}
+              停止当前工作
+            </Button>
           )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-7 px-2.5 text-xs"
-            disabled={!canCancel || canceling}
-            onClick={() => onCancelWorker(swarm.id, activeWorker.name)}
-          >
-            {canceling ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <Ban className="size-3.5" />
-            )}
-            取消本轮
-          </Button>
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="h-7 px-2.5 text-xs"
+            className="h-7 px-2.5 text-xs text-muted-foreground"
             disabled={!canClose || closing}
             onClick={() => onCloseWorker(swarm.id, activeWorker.name)}
           >
@@ -3007,15 +3212,13 @@ function WorkerWorkbenchTabView({
             ) : (
               <Power className="size-3.5" />
             )}
-            关闭会话
+            让它退出
           </Button>
         </div>
       </div>
 
-      {/* Scrollable Needs You Cards + NormalizedEntry Live Stream */}
       <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-3 p-4">
-          {/* Inline Pending Permission Cards */}
+        <div className="mx-auto max-w-3xl space-y-3 px-5 py-4">
           {workerPermissions.map((perm) => (
             <PermissionRequestCard
               key={perm.id}
@@ -3027,17 +3230,14 @@ function WorkerWorkbenchTabView({
             />
           ))}
 
-          {/* Inline Auth Required Card */}
           {activeWorker.status === "auth_required" && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warn/50 bg-warn/10 p-3 text-xs">
               <div className="flex items-start gap-2">
                 <KeyRound className="mt-0.5 size-4 shrink-0 text-warn" />
                 <div className="space-y-0.5">
-                  <div className="font-medium text-warn">
-                    需要登录授权（Needs You）
-                  </div>
+                  <div className="font-medium text-foreground">需要登录</div>
                   <div className="text-muted-foreground">
-                    {providerDisplayName(activeWorker.provider, customLabels)} 尚未完成账号认证，请在终端完成登录后继续。
+                    {providerName} 还没有登录，请在终端完成登录后它会继续工作。
                   </div>
                 </div>
               </div>
@@ -3058,44 +3258,36 @@ function WorkerWorkbenchTabView({
             </div>
           )}
 
-          {/* Subtle Muted Permission Caveat */}
           {activeWorker.permissionCaveat && (
-            <div className="flex items-start gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+            <div className="flex items-start gap-2 text-[11px] text-muted-foreground">
               <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
               <span>{activeWorker.permissionCaveat}</span>
             </div>
           )}
 
-          {/* Live NormalizedEntry Stream */}
-          {(() => {
-            const visibleEntries = activeWorker.entries.filter(
-              isVisibleWorkerEntry
-            )
-            return visibleEntries.length === 0 ? (
-              <div className="rounded-lg border bg-muted/15 p-6 text-center text-xs text-muted-foreground">
-                {activeWorker.status === "working" ||
-                activeWorker.status === "starting"
-                  ? "Agent 正在运行中，实时事件将在此显示…"
-                  : "暂无实时输出记录。"}
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {visibleEntries.map((entry) => (
-                  <NormalizedEntryCard
-                    key={`${entry.seq}-${entry.id}`}
-                    entry={entry}
-                    cwd={activeWorker.cwd}
-                  />
-                ))}
-              </div>
-            )
-          })()}
+          {visibleEntries.length === 0 ? (
+            <div className="py-10 text-center text-xs text-muted-foreground">
+              {activeWorker.status === "working" ||
+              activeWorker.status === "starting"
+                ? "正在工作，过程会实时显示在这里…"
+                : "暂无实时输出记录。"}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {visibleEntries.map((entry) => (
+                <NormalizedEntryCard
+                  key={`${entry.seq}-${entry.id}`}
+                  entry={entry}
+                  cwd={activeWorker.cwd}
+                />
+              ))}
+            </div>
+          )}
         </div>
       </ScrollArea>
 
-      {/* Bottom Follow-Up / Steer Input Box */}
-      <div className="space-y-2 border-t bg-muted/10 p-3">
-        <div className="flex items-center gap-2">
+      <div className="border-t px-5 py-3">
+        <div className="mx-auto flex max-w-3xl items-center gap-2">
           <Input
             value={messageDraft}
             disabled={activeWorker.status === "closed" || sendingMessage}
@@ -3118,10 +3310,8 @@ function WorkerWorkbenchTabView({
             }}
             placeholder={
               activeWorker.status === "closed"
-                ? "此 Agent 会话已关闭"
-                : activeWorker.status === "working"
-                  ? `向 ${activeWorker.name} 发送实时纠偏或补充指令…`
-                  : `向 ${activeWorker.name} 发送后续指令…`
+                ? `${activeWorker.name} 已退出`
+                : `给 ${activeWorker.name} 补充说明或调整方向…`
             }
             className="h-8 flex-1 bg-background text-xs"
           />
@@ -3129,15 +3319,16 @@ function WorkerWorkbenchTabView({
             type="button"
             disabled={activeWorker.status === "closed"}
             onClick={() => onChallengeModeChange(!challengeMode)}
+            aria-pressed={challengeMode}
             className={cn(
-              "inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs transition-colors disabled:opacity-50",
+              "inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50",
               challengeMode
                 ? "border-warn/50 bg-warn/15 text-warn"
                 : "border-input bg-background text-muted-foreground hover:text-foreground"
             )}
-            title="标记为对抗质询轮次"
+            title="开启后，这条消息会要求它从反面重新审视自己的结论"
           >
-            <span>质询</span>
+            要求复核
           </button>
           <Button
             type="button"
@@ -3158,28 +3349,6 @@ function WorkerWorkbenchTabView({
             发送
           </Button>
         </div>
-      </div>
-    </div>
-  )
-}
-
-function MetadataSlot({
-  label,
-  value,
-  mono = false
-}: {
-  label: string
-  value: string
-  mono?: boolean
-}) {
-  return (
-    <div className="min-w-0">
-      <div className="text-[11px] text-muted-foreground">{label}</div>
-      <div
-        className={cn("truncate text-xs font-medium", mono && "font-mono")}
-        title={value}
-      >
-        {value || "—"}
       </div>
     </div>
   )
@@ -3207,28 +3376,29 @@ function PermissionRequestCard({
 
   return (
     <section className="space-y-2.5 rounded-lg border border-warn/50 bg-warn/10 p-3 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge variant="warn" className="font-sans text-[11px]">
-          待审批 (Needs You)
-        </Badge>
-        <span className="font-medium text-foreground">{request.title}</span>
-        {request.kind && (
-          <Badge variant="outline" className="font-mono text-[11px]">
-            {request.kind}
-          </Badge>
-        )}
-        <span className="ml-auto text-[11px] text-muted-foreground">
-          {formatShortTime(request.createdAt)}
+      <div className="flex items-start gap-2">
+        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warn" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] text-muted-foreground">等你批准</div>
+          <div className="font-medium text-foreground">{request.title}</div>
+        </div>
+        <span className="text-[11px] tabular-nums text-muted-foreground">
+          {formatClockTime(request.createdAt)}
         </span>
       </div>
 
       {formattedInput && (
-        <pre className="max-h-36 overflow-auto rounded-md border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
-          {formattedInput}
-        </pre>
+        <details className="pl-6">
+          <summary className="cursor-pointer select-none text-[11px] text-muted-foreground hover:text-foreground">
+            查看具体内容
+          </summary>
+          <pre className="mt-1.5 max-h-36 overflow-auto rounded-md border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
+            {formattedInput}
+          </pre>
+        </details>
       )}
 
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5 pl-6">
         {request.options.map((option) => (
           <Button
             key={option.optionId}
@@ -3251,11 +3421,19 @@ function PermissionRequestCard({
           disabled={busy}
           onClick={() => onResolve(null, true)}
         >
-          取消
+          暂不处理
         </Button>
       </div>
     </section>
   )
+}
+
+const TOOL_STATUS_LABELS: Record<string, { label: string; className: string }> = {
+  completed: { label: "完成", className: "text-connected" },
+  running: { label: "进行中", className: "text-primary" },
+  in_progress: { label: "进行中", className: "text-primary" },
+  pending: { label: "等待中", className: "text-muted-foreground" },
+  failed: { label: "未成功", className: "text-warn" }
 }
 
 function NormalizedEntryCard({
@@ -3270,11 +3448,12 @@ function NormalizedEntryCard({
   switch (entry.kind) {
     case "thought":
       return (
-        <details className="rounded-md border bg-muted/20 text-xs">
-          <summary className="cursor-pointer select-none px-3 py-1.5 text-muted-foreground hover:text-foreground">
-            {entry.title || "思考过程"}
+        <details className="group/thought text-xs">
+          <summary className="flex cursor-pointer select-none items-center gap-1.5 py-0.5 text-muted-foreground hover:text-foreground">
+            <ChevronRight className="size-3 shrink-0 transition-transform group-open/thought:rotate-90" />
+            <span className="truncate">{entry.title || "思考过程"}</span>
           </summary>
-          <div className="border-t bg-background/60 px-3 py-2 text-xs text-muted-foreground whitespace-pre-wrap">
+          <div className="ml-4 mt-1 border-l pl-3 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap">
             {entry.text || "—"}
           </div>
         </details>
@@ -3282,7 +3461,7 @@ function NormalizedEntryCard({
 
     case "message":
       return (
-        <div className="rounded-lg border bg-card p-3 text-xs">
+        <div className="rounded-lg border bg-card px-3.5 py-3 text-[13px] leading-relaxed">
           <AssistantMarkdown
             text={entry.text ?? ""}
             cwd={cwd}
@@ -3292,46 +3471,32 @@ function NormalizedEntryCard({
       )
 
     case "tool_call": {
-      const statusVariant: BadgeVariant =
-        entry.toolStatus === "completed"
-          ? "success"
-          : entry.toolStatus === "running" || entry.toolStatus === "in_progress"
-            ? "primary"
-            : entry.toolStatus === "failed"
-              ? "warn"
-              : "outline"
+      const status = entry.toolStatus
+        ? (TOOL_STATUS_LABELS[entry.toolStatus] ?? null)
+        : null
+      const title = entry.title || "执行操作"
       return (
-        <div className="space-y-1.5 rounded-md border bg-muted/15 p-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Wrench className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="font-medium">
-              {entry.title || entry.toolCallId || "工具调用"}
-            </span>
-            {entry.toolKind && (
-              <Badge variant="outline" className="font-mono text-[11px]">
-                {entry.toolKind}
-              </Badge>
+        <details className="group/tool text-xs">
+          <summary
+            className={cn(
+              "flex select-none items-center gap-1.5 py-0.5 text-muted-foreground",
+              entry.text ? "cursor-pointer hover:text-foreground" : "cursor-default list-none"
             )}
-            {entry.toolStatus && (
-              <Badge
-                variant={statusVariant}
-                className="ml-auto font-mono text-[11px]"
-              >
-                {entry.toolStatus}
-              </Badge>
+          >
+            <Wrench className="size-3 shrink-0" />
+            <span className="truncate text-foreground/80">{title}</span>
+            {status && (
+              <span className={cn("ml-auto shrink-0 text-[11px]", status.className)}>
+                {status.label}
+              </span>
             )}
-          </div>
+          </summary>
           {entry.text && (
-            <details className="rounded border bg-background">
-              <summary className="cursor-pointer px-2 py-1 text-[11px] text-muted-foreground">
-                查看工具输出
-              </summary>
-              <pre className="max-h-48 overflow-auto border-t p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
-                {entry.text}
-              </pre>
-            </details>
+            <pre className="ml-4 mt-1 max-h-48 overflow-auto rounded-md border bg-muted/20 p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
+              {entry.text}
+            </pre>
           )}
-        </div>
+        </details>
       )
     }
 
@@ -3341,7 +3506,7 @@ function NormalizedEntryCard({
           <div className="flex items-center gap-1.5">
             <FileDiff className="size-3.5 shrink-0 text-primary" />
             <span className="truncate font-mono text-[12px] font-medium">
-              {entry.diffPath || entry.title || "文件变更"}
+              {entry.diffPath || entry.title || "文件改动"}
             </span>
           </div>
           <div className="grid gap-1.5 font-mono text-[11px]">
@@ -3369,7 +3534,7 @@ function NormalizedEntryCard({
         <div className="space-y-1.5 rounded-md border bg-muted/15 p-2.5 text-xs">
           <div className="flex items-center gap-1.5 font-medium">
             <ListChecks className="size-3.5 text-primary" />
-            <span>{entry.title || "执行计划"}</span>
+            <span>{entry.title || "计划"}</span>
           </div>
           {items.length > 0 ? (
             <ul className="space-y-1">
@@ -3405,12 +3570,12 @@ function NormalizedEntryCard({
 
     case "status":
       return (
-        <div className="flex items-center gap-2 px-1 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-2 py-0.5 text-[11px] text-muted-foreground">
           <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50" />
           <span>{entry.title || entry.text || "状态更新"}</span>
           {entry.title && entry.text && <span>· {entry.text}</span>}
           <span className="ml-auto tabular-nums">
-            {formatShortTime(entry.createdAt)}
+            {formatClockTime(entry.createdAt)}
           </span>
         </div>
       )
@@ -3428,6 +3593,7 @@ function NormalizedEntryCard({
       )
   }
 }
+
 
 export interface PlanChecklistItem {
   text: string
@@ -3530,7 +3696,7 @@ function groupWorkspaceChanges(workers: readonly SwarmWorker[]): WorkspaceChange
     }
   }
   if (sharedFiles.size || sharedNotices.size) {
-    groups.unshift({ name: "共享工作区", shared: true, files: [...sharedFiles.values()], notices: [...sharedNotices] })
+    groups.unshift({ name: "项目目录", shared: true, files: [...sharedFiles.values()], notices: [...sharedNotices] })
   }
   return groups
 }
@@ -3557,51 +3723,56 @@ function ChangesAndVerificationTabView({
   onRunVerification: () => void
 }) {
   const targetOptions = useMemo(() => {
-    const opts = [{ value: "", label: "项目根目录" }]
+    const opts = [{ value: "", label: "在项目目录运行" }]
     for (const w of workers) {
       if (w.workspaceMode === "worktree" || w.worktreeBranch) {
         opts.push({
           value: w.name,
-          label: `${w.name} (${w.worktreeBranch ?? "worktree"})`
+          label: `在 ${w.name} 的副本运行`
         })
       }
     }
     return opts
   }, [workers])
+  const totalFiles = groups.reduce((acc, group) => acc + group.files.length, 0)
 
   return (
     <ScrollArea className="min-h-0 flex-1">
-      <div className="space-y-4 p-4">
+      <div className="mx-auto max-w-3xl space-y-6 px-5 py-4">
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold">最近一轮文件变更</h4>
-            <span className="text-[11px] text-muted-foreground tabular-nums">
-              {groups.reduce(
-                (acc, group) => acc + group.files.length,
-                0
-              )}{" "}
-              个文件
-            </span>
-          </div>
+          <SectionHeading
+            title="改动的文件"
+            meta={totalFiles > 0 ? `${totalFiles} 个` : undefined}
+          />
 
           {groups.length === 0 ? (
-            <div className="rounded-lg border bg-muted/15 p-4 text-center text-xs text-muted-foreground">
-              暂未检测到文件变更。
-            </div>
+            <p className="py-4 text-center text-xs text-muted-foreground">
+              助手还没有改动任何文件。
+            </p>
           ) : (
             <div className="space-y-3">
               {groups.map((group) => (
-                <div key={group.name} className="space-y-2 rounded-lg border bg-card p-3">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-medium">{group.name}</span>
-                    {group.branch && <Badge variant="outline" className="font-mono text-[11px]">
-                      <GitBranch className="size-3" />{group.branch}
-                    </Badge>}
-                    <span className="ml-auto text-muted-foreground">{group.files.length} 项变更</span>
-                  </div>
-                  {group.notices.map((notice) => <p key={notice} className="text-xs text-muted-foreground">{notice}</p>)}
-                  <div className="space-y-1.5">
-                    {group.files.map((change) => <FileChangeRow key={change.path} change={change} shared={group.shared} />)}
+                <div key={group.name} className="space-y-1.5">
+                  {(groups.length > 1 || !group.shared) && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                      <span className="font-medium text-foreground/80">
+                        {group.shared ? group.name : `${group.name} 的副本`}
+                      </span>
+                      {group.branch && (
+                        <span className="inline-flex items-center gap-1 font-mono">
+                          <GitBranch className="size-3" />
+                          {group.branch}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {group.notices.map((notice) => (
+                    <p key={notice} className="text-xs text-muted-foreground">{notice}</p>
+                  ))}
+                  <div className="overflow-hidden rounded-lg border bg-card">
+                    {group.files.map((change) => (
+                      <FileChangeRow key={change.path} change={change} shared={group.shared} />
+                    ))}
                   </div>
                 </div>
               ))}
@@ -3609,15 +3780,11 @@ function ChangesAndVerificationTabView({
           )}
         </section>
 
-        {/* Verification Command Runner */}
-        <section className="space-y-2.5 rounded-lg border bg-card p-3">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold">独立验证命令</h4>
-            <span className="text-[11px] text-muted-foreground">
-              真实记录 exit code、stdout 与 stderr
-            </span>
-          </div>
-
+        <section className="space-y-2.5">
+          <SectionHeading
+            title="运行检查"
+            meta="用测试或构建命令确认改动没问题"
+          />
           <div className="flex flex-wrap items-center gap-2">
             <Input
               value={verifyCommand}
@@ -3633,8 +3800,9 @@ function ChangesAndVerificationTabView({
                   onRunVerification()
                 }
               }}
-              placeholder="例如 pnpm test 或 cargo test --manifest-path src-tauri/Cargo.toml"
-              className="h-8 min-w-[240px] flex-1 font-mono text-xs"
+              placeholder="例如 pnpm test"
+              className="h-8 min-w-[220px] flex-1 font-mono text-xs"
+              aria-label="检查命令"
             />
             {targetOptions.length > 1 && (
               <Select
@@ -3643,7 +3811,7 @@ function ChangesAndVerificationTabView({
                 options={targetOptions}
                 triggerClassName="w-auto min-w-[160px]"
                 className="h-8 text-xs"
-                aria-label="验证执行目录"
+                aria-label="在哪里运行"
               />
             )}
             <Button
@@ -3658,90 +3826,63 @@ function ChangesAndVerificationTabView({
               ) : (
                 <Play className="size-3.5" />
               )}
-              运行验证
+              运行
             </Button>
           </div>
-        </section>
 
-        {/* Verification History */}
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold">验证记录</h4>
-            <span className="text-[11px] text-muted-foreground tabular-nums">
-              {swarm.verifications.length} 条
-            </span>
-          </div>
-
-          {swarm.verifications.length === 0 ? (
-            <div className="rounded-lg border bg-muted/15 p-4 text-center text-xs text-muted-foreground">
-              暂无验证记录。
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {swarm.verifications.map((record) => (
-                <div
-                  key={record.id}
-                  className="space-y-1.5 rounded-lg border bg-card p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FileCheck
-                      className={cn(
-                        "size-3.5 shrink-0",
-                        record.exitCode === 0
-                          ? "text-connected"
-                          : "text-destructive"
+          {swarm.verifications.length > 0 && (
+            <div className="overflow-hidden rounded-lg border bg-card">
+              {swarm.verifications.map((record) => {
+                const passed = record.exitCode === 0
+                return (
+                  <details key={record.id} className="group/verify border-b last:border-b-0">
+                    <summary className="flex cursor-pointer select-none items-center gap-2 px-3 py-2 text-xs hover:bg-accent/40">
+                      {passed ? (
+                        <CheckCircle2 className="size-3.5 shrink-0 text-connected" />
+                      ) : (
+                        <XCircle className="size-3.5 shrink-0 text-destructive" />
                       )}
-                    />
-                    <code className="break-all font-mono text-[12px]">
-                      {record.command}
-                    </code>
-                    <Badge
-                      variant={
-                        record.exitCode === 0 ? "success" : "destructive"
-                      }
-                      className="ml-auto font-mono text-[11px]"
-                    >
-                      exit {record.exitCode}
-                    </Badge>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                    <span>
-                      {formatTime(record.startedAt)} → {formatTime(record.endedAt)}
-                    </span>
-                    <span className="truncate font-mono" title={record.cwd}>
-                      {record.cwd}
-                    </span>
-                  </div>
-
-                  {record.stdoutPreview && (
-                    <details className="rounded border bg-background">
-                      <summary className="cursor-pointer px-2 py-1 text-[11px] text-muted-foreground">
-                        stdout 预览
-                      </summary>
-                      <pre className="max-h-48 overflow-auto border-t p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
-                        {record.stdoutPreview}
-                      </pre>
-                    </details>
-                  )}
-
-                  {record.stderrPreview && (
-                    <details className="rounded border border-destructive/30 bg-destructive/5">
-                      <summary className="cursor-pointer px-2 py-1 text-[11px] text-destructive">
-                        stderr 预览
-                      </summary>
-                      <pre className="max-h-48 overflow-auto border-t p-2 font-mono text-[11px] text-destructive whitespace-pre-wrap break-words">
-                        {record.stderrPreview}
-                      </pre>
-                    </details>
-                  )}
-
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    <FilePathButton path={record.stdoutPath} label="stdout" />
-                    <FilePathButton path={record.stderrPath} label="stderr" />
-                  </div>
-                </div>
-              ))}
+                      <code className="min-w-0 truncate font-mono text-[12px]" title={record.command}>
+                        {record.command}
+                      </code>
+                      <span
+                        className={cn(
+                          "shrink-0 text-[11px]",
+                          passed ? "text-connected" : "text-destructive"
+                        )}
+                      >
+                        {passed ? "通过" : `未通过（exit ${record.exitCode}）`}
+                      </span>
+                      <span
+                        className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground"
+                        title={`${formatTime(record.startedAt)} · ${record.cwd}`}
+                      >
+                        {formatClockTime(record.endedAt)}
+                      </span>
+                      <ChevronRight className="size-3 shrink-0 text-muted-foreground transition-transform group-open/verify:rotate-90" />
+                    </summary>
+                    <div className="space-y-2 border-t bg-muted/10 px-3 py-2.5">
+                      {record.stdoutPreview && (
+                        <pre className="max-h-48 overflow-auto rounded border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-words">
+                          {record.stdoutPreview}
+                        </pre>
+                      )}
+                      {record.stderrPreview && (
+                        <pre className="max-h-48 overflow-auto rounded border border-destructive/30 bg-destructive/5 p-2 font-mono text-[11px] text-destructive whitespace-pre-wrap break-words">
+                          {record.stderrPreview}
+                        </pre>
+                      )}
+                      {!record.stdoutPreview && !record.stderrPreview && (
+                        <p className="text-[11px] text-muted-foreground">没有输出。</p>
+                      )}
+                      <div className="flex flex-wrap gap-1">
+                        <FilePathButton path={record.stdoutPath} label="完整输出" />
+                        <FilePathButton path={record.stderrPath} label="错误日志" />
+                      </div>
+                    </div>
+                  </details>
+                )
+              })}
             </div>
           )}
         </section>
@@ -3750,43 +3891,42 @@ function ChangesAndVerificationTabView({
   )
 }
 
-function FileChangeRow({ change, shared = false }: { change: CollabFileChange; shared?: boolean }) {
-  const changeLabel =
-    change.changeType === "added"
-      ? "新增"
-      : change.changeType === "deleted"
-        ? "删除"
-        : "修改"
+function SectionHeading({ title, meta }: { title: string; meta?: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <h4 className="text-xs font-semibold">{title}</h4>
+      {meta && <span className="text-[11px] text-muted-foreground">{meta}</span>}
+    </div>
+  )
+}
 
+function FileChangeRow({ change, shared = false }: { change: CollabFileChange; shared?: boolean }) {
+  const outOfScope = !shared && change.allowed === false
   const headerRow = (
     <div
       className={cn(
-        "flex items-center gap-2 rounded px-2 py-1 text-xs",
-        !shared && change.allowed === false && "bg-destructive/10 text-destructive"
+        "flex items-center gap-2 px-3 py-1.5 text-xs",
+        outOfScope && "bg-destructive/5"
       )}
     >
       <ChangeIcon change={change} />
-      <span className="break-all font-mono">{change.path}</span>
-      <Badge variant="outline" className="ml-auto font-sans text-[11px]">
-        {changeLabel}
-      </Badge>
-      {!shared && change.allowed != null && <Badge
-        variant={change.allowed ? "success" : "destructive"}
-        className="font-sans text-[11px]"
-      >
-        {change.allowed ? "允许" : "越界"}
-      </Badge>}
+      <span className="min-w-0 break-all font-mono text-[12px]">{change.path}</span>
+      {outOfScope && (
+        <Badge variant="destructive" className="ml-auto shrink-0 font-sans text-[11px]">
+          超出允许范围
+        </Badge>
+      )}
     </div>
   )
 
   if (!change.diffPreview) {
-    return <div className="rounded-md border bg-muted/15">{headerRow}</div>
+    return <div className="border-b last:border-b-0">{headerRow}</div>
   }
 
   return (
-    <details className="rounded-md border bg-muted/15">
-      <summary className="cursor-pointer list-none">{headerRow}</summary>
-      <pre className="max-h-64 overflow-auto border-t bg-background p-2 font-mono text-[11px] leading-relaxed">
+    <details className="border-b last:border-b-0">
+      <summary className="cursor-pointer list-none hover:bg-accent/40">{headerRow}</summary>
+      <pre className="max-h-64 overflow-auto border-t bg-muted/10 p-2 font-mono text-[11px] leading-relaxed">
         {change.diffPreview.split(/\r?\n/).map((line, i) => (
           <div
             key={i}
@@ -3813,11 +3953,11 @@ function ChangeIcon({ change }: { change: CollabFileChange }) {
   const cls = "size-3.5 shrink-0"
   switch (change.changeType) {
     case "added":
-      return <FilePlus className={cn(cls, "text-connected")} />
+      return <FilePlus className={cn(cls, "text-connected")} aria-label="新增" />
     case "deleted":
-      return <FileX className={cn(cls, "text-destructive")} />
+      return <FileX className={cn(cls, "text-destructive")} aria-label="删除" />
     default:
-      return <FileEdit className={cn(cls, "text-muted-foreground")} />
+      return <FileEdit className={cn(cls, "text-muted-foreground")} aria-label="修改" />
   }
 }
 
@@ -3840,6 +3980,7 @@ function FilePathButton({ path, label }: { path: string; label: string }) {
     </Button>
   )
 }
+
 
 function LegacyV1FlowReadOnlyView({ flow }: { flow: CollabFlow }) {
   const statusMeta = LEGACY_STATUS_LABELS[flow.status] ?? {

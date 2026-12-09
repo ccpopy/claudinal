@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  AlertCircle,
   Bot,
   CheckCircle2,
+  ChevronDown,
   Circle,
   ExternalLink,
+  Info,
   Loader2,
   PlugZap,
   Plus,
@@ -17,9 +20,15 @@ import {
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger
+} from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select } from "@/components/ui/select"
+import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -31,9 +40,11 @@ import {
   type CollabProviderProtocol,
   type CollabProviderStatus
 } from "@/lib/ipc"
+import { cn } from "@/lib/utils"
 import {
   ACP_PROVIDER_PRESETS,
   BUILTIN_COLLAB_PROVIDERS,
+  CURRENT_COLLAB_SETTINGS_VERSION,
   DEFAULT_COLLAB_SETTINGS,
   MAX_CHALLENGE_ROUNDS,
   MAX_COLLAB_WORKERS,
@@ -57,8 +68,6 @@ import {
 } from "@/lib/collabSettings"
 import {
   SettingsCard,
-  SettingsCardTitle,
-  SettingsEmptyState,
   SettingsSection,
   SettingsSectionBody,
   SettingsSectionFooter,
@@ -75,10 +84,10 @@ interface BuiltInProviderMeta {
 export const BUILTIN_PROVIDER_METAS: readonly BuiltInProviderMeta[] = [
   {
     id: "antigravity",
-    label: "Antigravity (ACP)",
+    label: "Antigravity",
     defaultProtocol: "acp",
     defaultPermissionCaveat:
-      "Antigravity ACP 内置工具可能直接执行而跳过宿主审批回调，涉及写入的任务建议开启 Git Worktree 隔离。"
+      "Antigravity 的部分内置工具可能不经你确认就直接执行；需要改文件时，建议把工作目录设为「独立副本」。"
   },
   {
     id: "codex",
@@ -101,22 +110,23 @@ const WORKSPACE_MODE_OPTIONS: Array<{
   value: CollabWorkspaceMode
   label: string
 }> = [
-  { value: "inherit", label: "共享工作区（只读分析 / 轻量讨论推荐）" },
-  { value: "worktree", label: "独立 Git Worktree（并行写入隔离）" }
+  { value: "inherit", label: "共享项目目录" },
+  { value: "worktree", label: "独立副本（Git Worktree）" }
 ]
 
-const PERMISSION_POLICY_OPTIONS: Array<{
+export const PERMISSION_POLICY_OPTIONS: Array<{
   value: CollabPermissionPolicy
   label: string
 }> = [
-  { value: "ask_user", label: "弹窗 / 面板审批（默认）" },
-  { value: "auto_allow", label: "工作区内自动放行" },
-  { value: "read_only", label: "只读拦截（禁止写入与高风险工具）" }
+  { value: "follow_session", label: "跟随当前会话（推荐）" },
+  { value: "ask_user", label: "每次都问我" },
+  { value: "auto_allow", label: "项目内自动允许" },
+  { value: "read_only", label: "只读，禁止修改" }
 ]
 
 const PRESET_SELECT_OPTIONS = ACP_PROVIDER_PRESETS.map((preset) => ({
   value: preset.id,
-  label: `${preset.label} · ${[preset.command, ...preset.args].join(" ")}`
+  label: preset.label
 }))
 
 export function parseCustomAcpArgs(raw: string): string[] {
@@ -261,6 +271,66 @@ export function safeProviderStatusMessage(
   return trimmed
 }
 
+
+type ProviderAvailability = "checking" | "ready" | "needs_setup" | "missing" | "unknown"
+
+function providerAvailability(
+  status: CollabProviderStatus | null,
+  busy: boolean
+): ProviderAvailability {
+  if (busy) return "checking"
+  if (isStatusReady(status)) return "ready"
+  if (status?.installed) return "needs_setup"
+  if (status) return "missing"
+  return "unknown"
+}
+
+const AVAILABILITY_META: Record<
+  ProviderAvailability,
+  { label: string; variant: "success" | "warn" | "outline" }
+> = {
+  checking: { label: "检测中", variant: "outline" },
+  ready: { label: "可用", variant: "success" },
+  needs_setup: { label: "需配置", variant: "warn" },
+  missing: { label: "未安装", variant: "outline" },
+  unknown: { label: "未检测", variant: "outline" }
+}
+
+function AvailabilityIcon({ availability }: { availability: ProviderAvailability }) {
+  switch (availability) {
+    case "checking":
+      return <Loader2 className="size-4 animate-spin text-muted-foreground" />
+    case "ready":
+      return <CheckCircle2 className="size-4 text-connected" />
+    case "needs_setup":
+      return <AlertCircle className="size-4 text-warn" />
+    case "missing":
+      return <XCircle className="size-4 text-muted-foreground/60" />
+    default:
+      return <Circle className="size-4 text-muted-foreground/60" />
+  }
+}
+
+/** 行内副标题：可用时展示职责，否则告诉用户下一步该做什么。 */
+function providerSummaryLine(
+  availability: ProviderAvailability,
+  status: CollabProviderStatus | null,
+  responsibilityScope: string
+): string {
+  switch (availability) {
+    case "ready":
+      return responsibilityScope.trim() || "已就绪"
+    case "needs_setup":
+      return status?.authHint?.trim() || "已安装，但还需要登录或补充配置，展开查看"
+    case "missing":
+      return "未在本机找到，安装后点「重新检测」，或展开手动指定路径"
+    case "checking":
+      return "正在检测…"
+    default:
+      return "尚未检测"
+  }
+}
+
 export interface CollaborationViewProps {
   cfg: CollabSettings
   dirty: boolean
@@ -286,6 +356,7 @@ export interface CollaborationViewProps {
   onOpenLogin: (providerId: string) => void
   onOpenDocs: (docsUrl: string) => void
   onSave: () => void
+  defaultAdvancedOpen?: boolean
 }
 
 export function CollaborationView({
@@ -308,10 +379,10 @@ export function CollaborationView({
   onProbeAcp,
   onOpenLogin,
   onOpenDocs,
-  onSave
+  onSave,
+  defaultAdvancedOpen = false
 }: CollaborationViewProps) {
-  const allowedPathsText = cfg.defaultAllowedPaths.join("\n")
-  const enabledProviders = enabledProviderList(cfg)
+  const enabledCount = enabledProviderList(cfg).length
   const defaultProviderOptions = buildDefaultProviderOptions(cfg)
   const selectedPreset =
     ACP_PROVIDER_PRESETS.find((preset) => preset.id === selectedPresetId) ??
@@ -323,7 +394,7 @@ export function CollaborationView({
       <SettingsSectionHeader
         icon={Bot}
         title="协同"
-        description="通过蜂群与 ACP 协议调度外部 Agent，支持持久化多轮讨论、权限审批、工作区隔离与独立验证。"
+        description="让 Claude 邀请其他 AI 编程助手一起讨论、分工和互相检查。"
         actions={
           <Button
             variant="outline"
@@ -332,28 +403,38 @@ export function CollaborationView({
             disabled={loading}
           >
             <RefreshCw className={loading ? "animate-spin" : ""} />
-            刷新探测
+            重新检测
           </Button>
         }
       />
 
       <SettingsSectionBody>
-        <SettingsCard>
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <Label className="text-sm">启用协同 MCP</Label>
-              <div className="mt-0.5 text-xs text-muted-foreground">
-                开启后，新建的 Claude 会话将加载协同 MCP；当前已运行的会话不受影响。
-              </div>
+        <SettingsCard className="gap-0 space-y-0 p-0">
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div className="min-w-0">
+              <Label htmlFor="collab-enabled" className="text-sm">
+                启用协同
+              </Label>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                对之后新建的会话生效。
+              </p>
             </div>
             <Switch
+              id="collab-enabled"
               checked={cfg.enabled}
               onCheckedChange={(enabled) => onUpdate({ enabled })}
             />
           </div>
 
-          <div className="space-y-2">
-            <Label className="text-sm">默认 Agent</Label>
+          <Separator />
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0">
+              <Label className="text-sm">默认助手</Label>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                没有指定时，Claude 优先请它帮忙。
+              </p>
+            </div>
             <Select
               value={cfg.defaultProvider}
               onChange={(event) =>
@@ -362,162 +443,37 @@ export function CollaborationView({
                 })
               }
               options={defaultProviderOptions}
-              triggerClassName="max-w-[320px]"
+              triggerClassName="w-[220px]"
+              aria-label="默认助手"
             />
           </div>
 
-          <div className="space-y-4 rounded-md border bg-background/60 p-4">
-            <div>
-              <SettingsCardTitle description="控制新建蜂群 Worker 的工作区隔离、工具权限审批与并发上限。">
-                蜂群协同策略
-              </SettingsCardTitle>
-            </div>
+          <Separator />
 
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label className="text-xs text-muted-foreground">
-                  默认工作区隔离
-                </Label>
-                <Select
-                  value={cfg.defaultWorkspaceMode}
-                  onChange={(event) =>
-                    onUpdate({
-                      defaultWorkspaceMode: event.target
-                        .value as CollabWorkspaceMode
-                    })
-                  }
-                  options={WORKSPACE_MODE_OPTIONS}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label className="text-xs text-muted-foreground">
-                  默认权限策略
-                </Label>
-                <Select
-                  value={cfg.defaultPermissionPolicy}
-                  onChange={(event) =>
-                    onUpdate({
-                      defaultPermissionPolicy: event.target
-                        .value as CollabPermissionPolicy
-                    })
-                  }
-                  options={PERMISSION_POLICY_OPTIONS}
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label
-                  htmlFor="collab-max-workers"
-                  className="text-xs text-muted-foreground"
-                >
-                  最大并发 Worker 数（{MIN_COLLAB_WORKERS}–{MAX_COLLAB_WORKERS}）
-                </Label>
-                <Input
-                  id="collab-max-workers"
-                  type="number"
-                  min={MIN_COLLAB_WORKERS}
-                  max={MAX_COLLAB_WORKERS}
-                  value={cfg.maxWorkers}
-                  onChange={(event) => {
-                    const parsed = Number.parseInt(event.target.value, 10)
-                    if (!Number.isNaN(parsed)) {
-                      onUpdate({ maxWorkers: clampMaxWorkers(parsed) })
-                    }
-                  }}
-                  className="max-w-[140px] font-mono text-sm"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label
-                  htmlFor="collab-max-challenge-rounds"
-                  className="text-xs text-muted-foreground"
-                >
-                  最大对抗质询轮次（{MIN_CHALLENGE_ROUNDS}–{MAX_CHALLENGE_ROUNDS}）
-                </Label>
-                <Input
-                  id="collab-max-challenge-rounds"
-                  type="number"
-                  min={MIN_CHALLENGE_ROUNDS}
-                  max={MAX_CHALLENGE_ROUNDS}
-                  value={cfg.maxChallengeRounds}
-                  onChange={(event) => {
-                    const parsed = Number.parseInt(event.target.value, 10)
-                    if (!Number.isNaN(parsed)) {
-                      onUpdate({
-                        maxChallengeRounds: clampMaxChallengeRounds(parsed)
-                      })
-                    }
-                  }}
-                  className="max-w-[140px] font-mono text-sm"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 rounded-md border bg-background px-3 py-2">
-            <div>
-              <Label className="text-sm">默认允许写入</Label>
-              <div className="mt-0.5 text-xs text-muted-foreground">
-                写入 Worker 仍必须声明责任范围和允许路径；未启用写入时默认仅允许只读分析与评审。
-              </div>
-            </div>
-            <Switch
-              checked={cfg.allowWrites}
-              onCheckedChange={(allowWrites) => onUpdate({ allowWrites })}
-            />
-          </div>
-
-          <div className="space-y-2">
-            <Label className="text-sm">默认责任范围</Label>
-            <Textarea
-              value={cfg.defaultResponsibilityScope}
-              onChange={(event) =>
-                onUpdate({ defaultResponsibilityScope: event.target.value })
-              }
-              className="min-h-20 text-sm"
-            />
-          </div>
-
-          <div className="space-y-2">
-            <Label className="text-sm">默认允许路径</Label>
-            <Textarea
-              value={allowedPathsText}
-              onChange={(event) =>
-                onUpdate({
-                  defaultAllowedPaths: event.target.value
-                    .split(/\r?\n/)
-                    .map((line) => line.trim())
-                    .filter(Boolean)
-                })
-              }
-              placeholder="每行一个相对路径，例如 src 或 src-tauri/src/collab"
-              className="min-h-20 font-mono text-xs"
-              disabled={!cfg.allowWrites}
-            />
-          </div>
+          <AdvancedPolicy
+            cfg={cfg}
+            onUpdate={onUpdate}
+            defaultOpen={defaultAdvancedOpen}
+          />
         </SettingsCard>
 
         <section className="space-y-3">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-end justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold">内置 Agent 探测</h3>
+              <h3 className="text-sm font-semibold">可用助手</h3>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                探测本机已安装的 ACP 与 CLI Agent 及其协议能力；ACP Agent 支持实时握手测试。
+                打开开关的助手可以被邀请参与协同，已启用 {enabledCount} 个。
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <Badge variant="outline" className="font-sans">
-                已启用 {enabledProviders.length}
-              </Badge>
-              <Button variant="outline" size="sm" onClick={onResetScopes}>
-                <RotateCcw />
-                重置职责
-              </Button>
-            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={onResetScopes}
+            >
+              <RotateCcw />
+              恢复默认职责
+            </Button>
           </div>
 
           <div className="overflow-hidden rounded-lg border bg-card">
@@ -563,74 +519,54 @@ export function CollaborationView({
                 onOpenDocs={onOpenDocs}
               />
             ))}
-          </div>
-        </section>
-
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-semibold">自定义 ACP Agent</h3>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                接入任何支持 Agent Client Protocol（ACP）的外部 CLI，并可作为默认 Agent 或蜂群 Worker 调度。
-              </p>
-            </div>
-            <Badge variant="outline" className="font-sans">
-              已配置 {cfg.customAcpProviders.length}
-            </Badge>
-          </div>
-
-          <SettingsCard className="space-y-3 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Select
-                value={selectedPresetId}
-                onChange={(event) => onSelectPreset(event.target.value)}
-                options={PRESET_SELECT_OPTIONS}
-                triggerClassName="min-w-[240px] flex-1"
-                aria-label="选择 ACP Agent 预设"
+            {cfg.customAcpProviders.map((item, index) => (
+              <CustomAcpProviderRow
+                key={index}
+                item={item}
+                argsText={argsDrafts[index] ?? item.args.join(" ")}
+                status={providers[item.id] ?? null}
+                checking={checking.has(item.id)}
+                probing={probing.has(item.id)}
+                onChange={(patch, rawArgsText) =>
+                  onUpdateCustom(index, patch, rawArgsText)
+                }
+                onProbe={() =>
+                  onProbeAcp(item.id.trim(), item.label.trim() || item.id)
+                }
+                onDelete={() => onRemoveCustom(index)}
               />
-              <Button variant="outline" size="sm" onClick={onAddPreset}>
-                <Plus />
-                使用预设添加
-              </Button>
-              <Button variant="secondary" size="sm" onClick={onAddBlankCustom}>
-                <Plus />
-                添加自定义 ACP
-              </Button>
-            </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed px-3 py-2.5">
+            <span className="text-xs text-muted-foreground">
+              添加其他 ACP 助手
+            </span>
+            <Select
+              value={selectedPresetId}
+              onChange={(event) => onSelectPreset(event.target.value)}
+              options={PRESET_SELECT_OPTIONS}
+              triggerClassName="h-8 w-[180px] text-xs"
+              aria-label="选择 ACP 助手预设"
+            />
+            <Button variant="outline" size="sm" onClick={onAddPreset}>
+              <Plus />
+              添加
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={onAddBlankCustom}
+            >
+              手动配置
+            </Button>
             {selectedPreset?.note && (
-              <p className="text-xs text-muted-foreground">
+              <p className="basis-full text-xs text-muted-foreground">
                 {selectedPreset.note}
               </p>
             )}
-          </SettingsCard>
-
-          {cfg.customAcpProviders.length === 0 ? (
-            <SettingsEmptyState className="h-28 px-4">
-              <p className="text-xs text-muted-foreground">
-                暂未添加自定义 ACP Agent，可从上方预设一键添加或手动创建。
-              </p>
-            </SettingsEmptyState>
-          ) : (
-            <div className="space-y-3">
-              {cfg.customAcpProviders.map((item, index) => (
-                <CustomAcpProviderCard
-                  key={index}
-                  item={item}
-                  argsText={argsDrafts[index] ?? item.args.join(" ")}
-                  status={providers[item.id] ?? null}
-                  checking={checking.has(item.id)}
-                  probing={probing.has(item.id)}
-                  onChange={(patch, rawArgsText) =>
-                    onUpdateCustom(index, patch, rawArgsText)
-                  }
-                  onProbe={() =>
-                    onProbeAcp(item.id.trim(), item.label.trim() || item.id)
-                  }
-                  onDelete={() => onRemoveCustom(index)}
-                />
-              ))}
-            </div>
-          )}
+          </div>
         </section>
       </SettingsSectionBody>
 
@@ -642,6 +578,308 @@ export function CollaborationView({
         {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
       </SettingsSectionFooter>
     </SettingsSection>
+  )
+}
+
+function AdvancedPolicy({
+  cfg,
+  onUpdate,
+  defaultOpen = false
+}: {
+  cfg: CollabSettings
+  onUpdate: (patch: Partial<CollabSettings>) => void
+  defaultOpen?: boolean
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  const allowedPathsText = cfg.defaultAllowedPaths.join("\n")
+  const isFollowSession = cfg.defaultPermissionPolicy === "follow_session"
+  const isReadOnly = cfg.defaultPermissionPolicy === "read_only"
+  const showManualAllowWrites = !isFollowSession && !isReadOnly
+  const showAllowedPaths = isFollowSession || (!isReadOnly && cfg.allowWrites)
+  const policySummary = isFollowSession
+    ? "跟随会话权限"
+    : isReadOnly || !cfg.allowWrites
+      ? "只读"
+      : "允许修改文件"
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          <span>
+            高级选项
+            <span className="ml-2 text-xs text-muted-foreground">
+              {policySummary} ·{" "}
+              {cfg.defaultWorkspaceMode === "worktree" ? "独立副本" : "共享目录"} ·
+              最多 {cfg.maxWorkers} 个同时运行
+            </span>
+          </span>
+          <ChevronDown
+            className={cn(
+              "size-4 shrink-0 text-muted-foreground transition-transform",
+              open && "rotate-180"
+            )}
+          />
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="grid gap-4 border-t bg-muted/20 px-4 py-4 md:grid-cols-2">
+          <Field label="工作目录" hint="改文件的任务建议用独立副本，互不干扰。">
+            <Select
+              value={cfg.defaultWorkspaceMode}
+              onChange={(event) =>
+                onUpdate({
+                  defaultWorkspaceMode: event.target.value as CollabWorkspaceMode
+                })
+              }
+              options={WORKSPACE_MODE_OPTIONS}
+              aria-label="工作目录"
+            />
+          </Field>
+
+          <Field
+            label="操作确认"
+            hint={
+              isFollowSession
+                ? "全权限或自动编辑会话下，助手可直接修改代码；规划模式下自动只读。"
+                : "助手要执行命令或改文件时怎么处理。"
+            }
+          >
+            <Select
+              value={cfg.defaultPermissionPolicy}
+              onChange={(event) =>
+                onUpdate({
+                  defaultPermissionPolicy: event.target
+                    .value as CollabPermissionPolicy
+                })
+              }
+              options={PERMISSION_POLICY_OPTIONS}
+              aria-label="操作确认"
+            />
+          </Field>
+
+          <Field
+            label="同时运行的助手"
+            htmlFor="collab-max-workers"
+            hint={`${MIN_COLLAB_WORKERS}–${MAX_COLLAB_WORKERS} 个`}
+          >
+            <Input
+              id="collab-max-workers"
+              type="number"
+              min={MIN_COLLAB_WORKERS}
+              max={MAX_COLLAB_WORKERS}
+              value={cfg.maxWorkers}
+              onChange={(event) => {
+                const parsed = Number.parseInt(event.target.value, 10)
+                if (!Number.isNaN(parsed)) {
+                  onUpdate({ maxWorkers: clampMaxWorkers(parsed) })
+                }
+              }}
+              className="max-w-[120px] text-sm tabular-nums"
+            />
+          </Field>
+
+          <Field
+            label="互相质疑的轮数"
+            htmlFor="collab-max-challenge-rounds"
+            hint={`助手之间反驳复核的上限，${MIN_CHALLENGE_ROUNDS}–${MAX_CHALLENGE_ROUNDS} 轮`}
+          >
+            <Input
+              id="collab-max-challenge-rounds"
+              type="number"
+              min={MIN_CHALLENGE_ROUNDS}
+              max={MAX_CHALLENGE_ROUNDS}
+              value={cfg.maxChallengeRounds}
+              onChange={(event) => {
+                const parsed = Number.parseInt(event.target.value, 10)
+                if (!Number.isNaN(parsed)) {
+                  onUpdate({
+                    maxChallengeRounds: clampMaxChallengeRounds(parsed)
+                  })
+                }
+              }}
+              className="max-w-[120px] text-sm tabular-nums"
+            />
+          </Field>
+
+          {showManualAllowWrites && (
+            <div className="flex items-center justify-between gap-4 rounded-md border bg-background px-3 py-2.5 md:col-span-2">
+              <div className="min-w-0">
+                <Label htmlFor="collab-allow-writes" className="text-sm">
+                  允许助手修改文件
+                </Label>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  关闭时助手只能阅读和给建议。
+                </p>
+              </div>
+              <Switch
+                id="collab-allow-writes"
+                checked={cfg.allowWrites}
+                onCheckedChange={(allowWrites) => onUpdate({ allowWrites })}
+              />
+            </div>
+          )}
+
+          {showAllowedPaths && (
+            <Field
+              label="允许修改的目录"
+              htmlFor="collab-allowed-paths"
+              hint="每行一个，相对项目根目录；留空表示不限制。"
+              className="md:col-span-2"
+            >
+              <Textarea
+                id="collab-allowed-paths"
+                value={allowedPathsText}
+                onChange={(event) =>
+                  onUpdate({
+                    defaultAllowedPaths: event.target.value
+                      .split(/\r?\n/)
+                      .map((line) => line.trim())
+                      .filter(Boolean)
+                  })
+                }
+                placeholder={"src\nsrc-tauri/src"}
+                className="min-h-16 font-mono text-xs"
+              />
+            </Field>
+          )}
+
+          <Field
+            label="新助手的默认职责"
+            htmlFor="collab-default-scope"
+            className="md:col-span-2"
+          >
+            <Textarea
+              id="collab-default-scope"
+              value={cfg.defaultResponsibilityScope}
+              onChange={(event) =>
+                onUpdate({ defaultResponsibilityScope: event.target.value })
+              }
+              className="min-h-14 text-sm"
+            />
+          </Field>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function Field({
+  label,
+  hint,
+  htmlFor,
+  className,
+  children
+}: {
+  label: string
+  hint?: string
+  htmlFor?: string
+  className?: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className={cn("space-y-1.5", className)}>
+      <Label htmlFor={htmlFor} className="text-xs font-medium">
+        {label}
+      </Label>
+      {children}
+      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
+    </div>
+  )
+}
+
+/** 一行摘要 + 可展开详情，内置与自定义助手共用。 */
+function ProviderRowShell({
+  name,
+  tag,
+  availability,
+  version,
+  summary,
+  enabled,
+  onEnabledChange,
+  defaultOpen,
+  children
+}: {
+  name: string
+  tag?: string
+  availability: ProviderAvailability
+  version?: string | null
+  summary: string
+  enabled: boolean
+  onEnabledChange: (enabled: boolean) => void
+  defaultOpen: boolean
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  const meta = AVAILABILITY_META[availability]
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="border-b last:border-b-0"
+    >
+      <div className="flex items-center gap-3 px-4 py-3">
+        <AvailabilityIcon availability={availability} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-sm font-medium">{name}</span>
+            {tag && (
+              <span className="text-[11px] text-muted-foreground">{tag}</span>
+            )}
+            <Badge variant={meta.variant} className="font-sans">
+              {meta.label}
+            </Badge>
+            {version && (
+              <span className="font-mono text-[11px] text-muted-foreground">
+                {version}
+              </span>
+            )}
+          </div>
+          <p
+            className="mt-0.5 truncate text-xs text-muted-foreground"
+            title={summary}
+          >
+            {summary}
+          </p>
+        </div>
+        <Switch
+          checked={enabled}
+          onCheckedChange={onEnabledChange}
+          aria-label={`启用 ${name}`}
+        />
+        <CollapsibleTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8 text-muted-foreground"
+            aria-label={open ? `收起 ${name} 设置` : `展开 ${name} 设置`}
+          >
+            <ChevronDown
+              className={cn(
+                "size-4 transition-transform",
+                open && "rotate-180"
+              )}
+            />
+          </Button>
+        </CollapsibleTrigger>
+      </div>
+      <CollapsibleContent>
+        <div className="space-y-3 px-4 pb-4 pl-11">{children}</div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function DetailNote({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+      <Info className="mt-0.5 size-3.5 shrink-0" />
+      <span>{children}</span>
+    </p>
   )
 }
 
@@ -676,182 +914,85 @@ function BuiltInProviderRow({
   onOpenLogin: () => void
   onOpenDocs: (docsUrl: string) => void
 }) {
-  const ready = isStatusReady(status)
-  const safeMessage = safeProviderStatusMessage(status)
-  const effectiveProtocol = status?.protocol ?? meta.defaultProtocol
-  const isAcp = effectiveProtocol === "acp"
   const busy = checking || probing
+  const availability = providerAvailability(status, busy)
+  const isAcp = (status?.protocol ?? meta.defaultProtocol) === "acp"
   const docsUrl = status?.docsUrl
   const permissionCaveat =
     status?.permissionCaveat ?? meta.defaultPermissionCaveat ?? null
+  const missingFlags = status?.missingFlags ?? []
 
   return (
-    <div className="space-y-3 border-b px-5 py-4 last:border-b-0">
-      <div className="flex flex-wrap items-start gap-3">
-        <div className="mt-0.5">
-          {busy ? (
-            <Loader2 className="size-4 animate-spin text-muted-foreground" />
-          ) : ready ? (
-            <CheckCircle2 className="size-4 text-primary" />
-          ) : status ? (
-            <XCircle className="size-4 text-muted-foreground" />
-          ) : (
-            <Circle className="size-4 text-muted-foreground" />
-          )}
-        </div>
+    <ProviderRowShell
+      name={meta.label}
+      availability={availability}
+      version={status?.version}
+      summary={providerSummaryLine(availability, status, responsibilityScope)}
+      enabled={enabled}
+      onEnabledChange={onEnabledChange}
+      defaultOpen={availability === "needs_setup"}
+    >
+      <Field label="职责" hint="告诉 Claude 这个助手擅长做什么。">
+        <Textarea
+          value={responsibilityScope}
+          onChange={(event) => onResponsibilityScopeChange(event.target.value)}
+          className="min-h-14 text-sm"
+          aria-label={`${meta.label} 职责`}
+        />
+      </Field>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold">{meta.label}</span>
-            <Badge
-              variant={isAcp ? "primary" : "secondary"}
-              className="font-mono"
-            >
-              {isAcp ? "ACP" : "CLI"}
-            </Badge>
-            <Badge
-              variant={enabled ? "primary" : "outline"}
-              className="font-sans"
-            >
-              {enabled ? "已启用" : "未启用"}
-            </Badge>
-            <Badge
-              variant={
-                ready
-                  ? "success"
-                  : status?.installed
-                    ? "warn"
-                    : "outline"
-              }
-              className="font-sans"
-            >
-              {busy
-                ? "检测中"
-                : ready
-                  ? "可用"
-                  : status?.installed
-                    ? "待配置"
-                    : status
-                      ? "未安装"
-                      : "待探测"}
-            </Badge>
-            {status?.version && (
-              <span className="font-mono text-[12px] text-muted-foreground">
-                {status.version}
-              </span>
-            )}
-          </div>
-
-          <div className="mt-1 break-all font-mono text-xs text-muted-foreground">
-            {status?.path ?? (busy ? "正在探测路径..." : "自动探测路径")}
-          </div>
-
-          {safeMessage && (
-            <div className="mt-1 text-xs text-muted-foreground">
-              {safeMessage}
-            </div>
-          )}
-
-          {status?.authHint && (
-            <div className="mt-1 text-xs text-muted-foreground">
-              {status.authHint}
-            </div>
-          )}
-
-          {permissionCaveat && (
-            <div className="mt-1 text-xs text-muted-foreground">
-              {permissionCaveat}
-            </div>
-          )}
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {isAcp && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={onProbeAcp}
-            >
-              {probing ? (
-                <Loader2 className="animate-spin" />
-              ) : (
-                <PlugZap />
-              )}
-              测试 ACP 握手
-            </Button>
-          )}
-          {meta.id === "antigravity" && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={openingLogin}
-              onClick={onOpenLogin}
-            >
-              {openingLogin ? (
-                <Loader2 className="animate-spin" />
-              ) : (
-                <Terminal />
-              )}
-              终端登录
-            </Button>
-          )}
-          <Switch checked={enabled} onCheckedChange={onEnabledChange} />
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-8"
-            disabled={!docsUrl}
-            onClick={() => docsUrl && onOpenDocs(docsUrl)}
-            aria-label="打开官方文档"
-            title="打开官方文档"
-          >
-            <ExternalLink className="size-4" />
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-2 md:grid-cols-[120px_1fr] md:items-center">
-        <Label className="text-xs text-muted-foreground">自定义路径</Label>
+      <Field label="程序路径" hint="留空则自动查找。">
         <Input
           value={path}
           onChange={(event) => onPathChange(event.target.value)}
           placeholder={status?.path ?? (meta.id === "antigravity" ? "agy" : meta.id)}
           className="font-mono text-xs"
+          aria-label={`${meta.label} 程序路径`}
         />
-      </div>
+      </Field>
 
-      <div className="grid gap-2 md:grid-cols-[120px_1fr] md:items-start">
-        <Label className="pt-2 text-xs text-muted-foreground">职责范围</Label>
-        <Textarea
-          value={responsibilityScope}
-          onChange={(event) =>
-            onResponsibilityScopeChange(event.target.value)
-          }
-          className="min-h-16 text-xs"
-        />
-      </div>
+      {missingFlags.length > 0 && (
+        <DetailNote>
+          当前版本缺少协同需要的参数（{missingFlags.join("、")}），请升级后重新检测。
+        </DetailNote>
+      )}
+      {permissionCaveat && <DetailNote>{permissionCaveat}</DetailNote>}
 
-      {status &&
-        (status.detectedFlags.length > 0 || status.missingFlags.length > 0) && (
-          <div className="flex flex-wrap gap-1.5">
-            {status.detectedFlags.map((flag) => (
-              <Badge key={`ok-${meta.id}-${flag}`} variant="primary">
-                {flag}
-              </Badge>
-            ))}
-            {status.missingFlags.map((flag) => (
-              <Badge key={`missing-${meta.id}-${flag}`} variant="warn">
-                缺少 {flag}
-              </Badge>
-            ))}
-          </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {isAcp && (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onProbeAcp}>
+            {probing ? <Loader2 className="animate-spin" /> : <PlugZap />}
+            测试连接
+          </Button>
         )}
-    </div>
+        {meta.id === "antigravity" && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={openingLogin}
+            onClick={onOpenLogin}
+          >
+            {openingLogin ? <Loader2 className="animate-spin" /> : <Terminal />}
+            登录
+          </Button>
+        )}
+        {docsUrl && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground"
+            onClick={() => onOpenDocs(docsUrl)}
+          >
+            <ExternalLink />
+            文档
+          </Button>
+        )}
+      </div>
+    </ProviderRowShell>
   )
 }
 
-function CustomAcpProviderCard({
+function CustomAcpProviderRow({
   item,
   argsText,
   status,
@@ -873,123 +1014,52 @@ function CustomAcpProviderCard({
   onProbe: () => void
   onDelete: () => void
 }) {
-  const ready = isStatusReady(status)
-  const safeMessage = safeProviderStatusMessage(status)
   const busy = checking || probing
+  const availability = providerAvailability(status, busy)
   const canProbe = Boolean(item.id.trim() && item.command.trim()) && !busy
+  const name = item.label.trim() || item.id.trim() || "未命名助手"
+  const summary = item.command.trim()
+    ? providerSummaryLine(availability, status, item.responsibilityScope)
+    : "还没有填写启动命令，展开完成配置"
 
   return (
-    <SettingsCard className="space-y-3 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {busy ? (
-            <Loader2 className="size-4 animate-spin text-muted-foreground" />
-          ) : ready ? (
-            <CheckCircle2 className="size-4 text-primary" />
-          ) : status ? (
-            <XCircle className="size-4 text-muted-foreground" />
-          ) : (
-            <Circle className="size-4 text-muted-foreground" />
-          )}
-          <span className="text-sm font-semibold">
-            {item.label.trim() || item.id.trim() || "未命名 ACP Agent"}
-          </span>
-          <Badge variant="primary" className="font-mono">
-            ACP
-          </Badge>
-          <Badge
-            variant={
-              ready ? "success" : status?.installed ? "warn" : "outline"
-            }
-            className="font-sans"
-          >
-            {busy
-              ? "检测中"
-              : ready
-                ? "可用"
-                : status?.installed
-                  ? "待配置"
-                  : status
-                    ? "未安装"
-                    : "待探测"}
-          </Badge>
-          {status?.version && (
-            <span className="font-mono text-[12px] text-muted-foreground">
-              {status.version}
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!canProbe}
-            onClick={onProbe}
-          >
-            {probing ? <Loader2 className="animate-spin" /> : <PlugZap />}
-            测试 ACP 握手
-          </Button>
-          <Switch
-            checked={item.enabled}
-            onCheckedChange={(enabled) => onChange({ enabled })}
-          />
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-8 text-muted-foreground hover:text-destructive"
-            onClick={onDelete}
-            aria-label="删除自定义 ACP Agent"
-            title="删除自定义 ACP Agent"
-          >
-            <Trash2 className="size-4" />
-          </Button>
-        </div>
-      </div>
-
-      {(status?.path || safeMessage) && (
-        <div className="space-y-0.5 text-xs text-muted-foreground">
-          {status?.path && (
-            <div className="break-all font-mono">{status.path}</div>
-          )}
-          {safeMessage && <div>{safeMessage}</div>}
-        </div>
-      )}
-
+    <ProviderRowShell
+      name={name}
+      tag="ACP"
+      availability={availability}
+      version={status?.version}
+      summary={summary}
+      enabled={item.enabled}
+      onEnabledChange={(enabled) => onChange({ enabled })}
+      defaultOpen={!item.command.trim()}
+    >
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="space-y-1.5">
-          <Label className="text-xs text-muted-foreground">显示名称</Label>
+        <Field label="显示名称">
           <Input
             value={item.label}
             onChange={(event) => onChange({ label: event.target.value })}
-            placeholder="例如 Goose (ACP)"
-            className="text-xs"
+            placeholder="例如 Goose"
+            className="text-sm"
           />
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs text-muted-foreground">唯一 ID</Label>
+        </Field>
+        <Field label="ID" hint="在对话中用于指代它，不能重复。">
           <Input
             value={item.id}
             onChange={(event) => onChange({ id: event.target.value })}
             placeholder="例如 goose"
             className="font-mono text-xs"
           />
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs text-muted-foreground">启动命令</Label>
+        </Field>
+        <Field label="启动命令">
           <Input
             value={item.command}
             onChange={(event) => onChange({ command: event.target.value })}
             placeholder="例如 npx 或 goose"
             className="font-mono text-xs"
           />
-        </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs text-muted-foreground">
-            启动参数（空格或换行分隔）
-          </Label>
-          <Textarea
-            rows={1}
+        </Field>
+        <Field label="启动参数" hint="空格或换行分隔。">
+          <Input
             value={argsText}
             onChange={(event) =>
               onChange(
@@ -997,25 +1067,41 @@ function CustomAcpProviderCard({
                 event.target.value
               )
             }
-            placeholder="例如 acp 或 -y @agentclientprotocol/codex-acp"
-            className="min-h-9 font-mono text-xs"
+            placeholder="例如 acp"
+            className="font-mono text-xs"
           />
-        </div>
+        </Field>
       </div>
 
-      <div className="space-y-1.5">
-        <Label className="text-xs text-muted-foreground">职责范围</Label>
+      <Field label="职责">
         <Textarea
           value={item.responsibilityScope}
           onChange={(event) =>
             onChange({ responsibilityScope: event.target.value })
           }
-          className="min-h-16 text-xs"
+          className="min-h-14 text-sm"
         />
+      </Field>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button variant="outline" size="sm" disabled={!canProbe} onClick={onProbe}>
+          {probing ? <Loader2 className="animate-spin" /> : <PlugZap />}
+          测试连接
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto text-muted-foreground hover:text-destructive"
+          onClick={onDelete}
+        >
+          <Trash2 />
+          移除
+        </Button>
       </div>
-    </SettingsCard>
+    </ProviderRowShell>
   )
 }
+
 
 export function Collaboration() {
   const [cfg, setCfg] = useState<CollabSettings>(() => loadCollabSettings())
@@ -1101,7 +1187,7 @@ export function Collaboration() {
         )
         setProviders((cur) => ({ ...cur, [providerId]: status }))
         if (isStatusReady(status)) {
-          toast.success(`${label} ACP 握手成功`)
+          toast.success(`${label} 连接正常`)
         } else if (status.message) {
           console.error(
             `[collab] ACP handshake not ready for ${providerId}:`,
@@ -1127,7 +1213,7 @@ export function Collaboration() {
     setOpeningLogin((cur) => new Set(cur).add(providerId))
     try {
       await collabOpenProviderLogin(providerId, overrides)
-      toast.success("已打开终端登录窗口")
+      toast.success("已打开登录窗口，请在终端里完成登录")
     } catch (error) {
       console.error(`[collab] open login for ${providerId} failed`, error)
     } finally {
@@ -1237,7 +1323,7 @@ export function Collaboration() {
         ...DEFAULT_COLLAB_SETTINGS.providerResponsibilityScopes
       }
     })
-    toast.success("内置 Agent 职责范围已重置为默认")
+    toast.success("已恢复默认职责")
   }, [update])
 
   const handleSave = useCallback(() => {
@@ -1248,6 +1334,7 @@ export function Collaboration() {
     }
     const sanitized: CollabSettings = {
       ...cfg,
+      settingsVersion: CURRENT_COLLAB_SETTINGS_VERSION,
       maxWorkers: clampMaxWorkers(cfg.maxWorkers),
       maxChallengeRounds: clampMaxChallengeRounds(cfg.maxChallengeRounds),
       customAcpProviders: cfg.customAcpProviders.map((item) => ({
@@ -1262,7 +1349,7 @@ export function Collaboration() {
     setCfg(sanitized)
     setArgsDrafts({})
     setDirty(false)
-    toast.success("协同设置已保存；MCP 注入对新会话生效")
+    toast.success("已保存，新建会话后生效")
   }, [cfg])
 
   const viewProps = useMemo<CollaborationViewProps>(

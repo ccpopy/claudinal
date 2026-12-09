@@ -47,8 +47,8 @@ use crate::collab::store::{
 };
 use crate::collab::types::{
     normalize_worker_name, parse_board_mentions, parse_board_tags, BoardMessage, CollabEvent,
-    CollabRuntimeSettings, NormalizedEntry, PendingPermissionRequest, SwarmSession, SwarmWorker,
-    WorkerConfigOption, WorkerUsage,
+    CollabRuntimeSettings, EffectiveCollabPolicy, NormalizedEntry, PendingPermissionRequest,
+    SwarmSession, SwarmWorker, WorkerConfigOption, WorkerUsage,
 };
 use crate::collab::worktree::{
     create_worker_worktree_in, remove_worker_worktree_in, WorkerWorktree,
@@ -773,6 +773,7 @@ impl CollabBroker {
                     "cwd": cwd,
                     "runtimeSessionId": runtime_session,
                     "settings": scope.settings.coordinator_status(),
+                    "workflowHint": build_workflow_hint(&scope.settings),
                     "providers": providers,
                     "swarms": swarms
                 }))
@@ -913,15 +914,17 @@ impl CollabBroker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::Other("swarmId is required".into()))?;
-                let since_seq = arguments
-                    .get("sinceSeq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let since_seq = arguments.get("sinceSeq").and_then(Value::as_u64);
+                let wait_for_idle = arguments
+                    .get("waitForIdle")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let timeout_secs = arguments
                     .get("timeoutSecs")
                     .and_then(Value::as_u64)
                     .unwrap_or(30);
-                self.wait_for_board(swarm_id, since_seq, timeout_secs).await
+                self.wait_for_board(swarm_id, since_seq, wait_for_idle, timeout_secs)
+                    .await
             }
             "swarm_control_worker" => {
                 let swarm_id = arguments
@@ -1195,14 +1198,13 @@ impl CollabBroker {
             )));
         }
 
-        let write_allowed = req.write_allowed.unwrap_or(settings.allow_writes);
-        let permission_policy = req
-            .permission_policy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.default_permission_policy)
-            .to_string();
+        let worker_policy = resolve_worker_policy(
+            &settings,
+            req.write_allowed,
+            req.permission_policy.as_deref(),
+        );
+        let write_allowed = worker_policy.write_allowed;
+        let permission_policy = worker_policy.permission_policy;
         let clear_on_new_task = req.clear_on_new_task.unwrap_or(false);
 
         let raw_allowed_paths = req
@@ -1331,8 +1333,8 @@ impl CollabBroker {
                 swarm_id: req.swarm_id.clone(),
                 author: "coordinator".into(),
                 author_provider: Some("claude".into()),
-                mentions: parse_board_mentions(&text),
-                tags: parse_board_tags(&text),
+                mentions: vec![worker_name.clone()],
+                tags: Vec::new(),
                 text,
                 reply_to_seq: None,
                 created_at: now_rfc3339(),
@@ -1421,7 +1423,11 @@ impl CollabBroker {
             let ext_sid = worker.external_session_id.clone();
 
             guard.last_seq += 1;
-            let mut text = if message.starts_with(&format!("@{worker_name}")) {
+            let stripped_body = message
+                .strip_prefix(&format!("@{worker_name}"))
+                .map(str::trim_start)
+                .filter(|rest| !rest.is_empty());
+            let mut text = if stripped_body.is_some() {
                 message.clone()
             } else {
                 format!("@{worker_name} {message}")
@@ -1429,16 +1435,22 @@ impl CollabBroker {
             if req.challenge == Some(true)
                 && !parse_board_tags(&text).iter().any(|t| t == "CHALLENGE")
             {
-                text = format!("@{worker_name} [CHALLENGE] {message}");
+                let body = stripped_body.unwrap_or(&message);
+                text = format!("@{worker_name} [CHALLENGE] {body}");
             }
+            let tags = if is_challenge {
+                vec!["CHALLENGE".to_string()]
+            } else {
+                parse_board_tags(&text)
+            };
             let msg = BoardMessage {
                 seq: guard.last_seq,
                 id: Uuid::new_v4().to_string(),
                 swarm_id: req.swarm_id.clone(),
                 author: "coordinator".into(),
                 author_provider: Some("claude".into()),
-                mentions: parse_board_mentions(&text),
-                tags: parse_board_tags(&text),
+                mentions: vec![worker_name.clone()],
+                tags,
                 text,
                 reply_to_seq: None,
                 created_at: now_rfc3339(),
@@ -1470,6 +1482,29 @@ impl CollabBroker {
                 &settings,
             )
             .await?;
+
+        // Transition idle/cancelled/failed/etc. worker to "starting" synchronously BEFORE
+        // spawning so an immediate `wait_for_board(wait_for_idle = true)` never returns
+        // prematurely with `allWorkersIdle: true` before the turn begins!
+        let (snapshot, started_worker) = {
+            let mut guard = swarm_arc.lock().await;
+            let mut started = None;
+            if let Some(worker) = guard.workers.iter_mut().find(|w| w.name == worker_name) {
+                if !matches!(worker.status.as_str(), "working" | "closed") {
+                    worker.status = "starting".into();
+                    worker.updated_at = now_rfc3339();
+                    started = Some(worker.clone());
+                    let _ = self.disk_write_swarm(&mut guard);
+                }
+            }
+            (guard.clone(), started)
+        };
+        if let Some(worker) = started_worker {
+            self.emit(CollabEvent::WorkerUpdated {
+                swarm_id: req.swarm_id.clone(),
+                worker,
+            });
+        }
 
         let turn_gen = handle.next_turn_gen();
         handle.peer_wake_count.store(0, Ordering::SeqCst);
@@ -1569,7 +1604,6 @@ impl CollabBroker {
             swarm_id: req.swarm_id.clone(),
             message: msg.clone(),
         });
-        self.notify_board(&req.swarm_id, msg.seq, "board");
 
         if !wake_targets.is_empty() {
             let is_peer_post = !matches!(author.as_str(), "coordinator" | "user" | "human");
@@ -1594,39 +1628,59 @@ impl CollabBroker {
                     }
                 };
 
-                // Only wake idle / cancelled workers BEFORE touching peer_wake_count so
-                // currently working workers never burn their max_challenge_rounds budget!
-                let should_wake = {
-                    let guard = swarm_arc.lock().await;
-                    guard
+                // Atomically verify the worker is idle/cancelled, check peer_wake_count budget,
+                // build the unread prompt, and transition status -> "starting" BEFORE spawning so
+                // an immediate `wait_for_board(wait_for_idle = true)` never returns prematurely!
+                let woken = {
+                    let mut guard = swarm_arc.lock().await;
+                    let is_wakeable = guard
                         .workers
                         .iter()
                         .find(|w| w.name == target_name)
-                        .is_some_and(|w| matches!(w.status.as_str(), "idle" | "cancelled"))
-                };
-                if !should_wake {
-                    continue;
-                }
-
-                if is_peer_post {
-                    let prev_wakes = handle.peer_wake_count.load(Ordering::SeqCst);
-                    if prev_wakes >= max_challenge_rounds {
+                        .is_some_and(|w| matches!(w.status.as_str(), "idle" | "cancelled"));
+                    if !is_wakeable {
+                        None
+                    } else if is_peer_post
+                        && handle.peer_wake_count.load(Ordering::SeqCst) >= max_challenge_rounds
+                    {
                         info!(
                             swarm = %req.swarm_id,
                             worker = %target_name,
-                            rounds = prev_wakes,
+                            rounds = handle.peer_wake_count.load(Ordering::SeqCst),
                             "skipping peer @mention wake: reached max_challenge_rounds circuit breaker"
                         );
-                        continue;
+                        None
+                    } else {
+                        if is_peer_post {
+                            handle.peer_wake_count.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            handle.peer_wake_count.store(0, Ordering::SeqCst);
+                        }
+                        let last_seen = handle.last_seen_board_seq.load(Ordering::SeqCst);
+                        let unread_prompt =
+                            format_unread_board_prompt(&guard.board, &target_name, last_seen, msg.seq);
+                        let worker = guard
+                            .workers
+                            .iter_mut()
+                            .find(|w| w.name == target_name)
+                            .expect("wakeable worker exists");
+                        worker.status = "starting".into();
+                        worker.updated_at = now_rfc3339();
+                        let w_clone = worker.clone();
+                        let _ = self.disk_write_swarm(&mut guard);
+                        Some((w_clone, unread_prompt))
                     }
-                    handle.peer_wake_count.fetch_add(1, Ordering::SeqCst);
-                } else {
-                    handle.peer_wake_count.store(0, Ordering::SeqCst);
-                }
+                };
 
-                let unread_prompt = self
-                    .build_unread_board_prompt(&req.swarm_id, &target_name, &handle, msg.seq)
-                    .await;
+                let Some((woken_worker, unread_prompt)) = woken else {
+                    continue;
+                };
+
+                self.emit(CollabEvent::WorkerUpdated {
+                    swarm_id: req.swarm_id.clone(),
+                    worker: woken_worker,
+                });
+
                 let turn_gen = handle.next_turn_gen();
                 handle.last_seen_board_seq.store(msg.seq, Ordering::SeqCst);
 
@@ -1649,13 +1703,18 @@ impl CollabBroker {
             }
         }
 
+        // Notify board listeners AFTER mentioned workers have been marked "starting" so
+        // concurrent `wait_for_board(wait_for_idle = true)` observers see active woke workers.
+        self.notify_board(&req.swarm_id, msg.seq, "board");
+
         Ok(msg)
     }
 
     pub fn wait_for_board<'a>(
         &'a self,
         swarm_id: &'a str,
-        since_seq: u64,
+        since_seq: Option<u64>,
+        wait_for_idle: bool,
         timeout_secs: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(async move {
@@ -1663,46 +1722,55 @@ impl CollabBroker {
             let mut rx = self.inner.board_notify.subscribe();
             let swarm_arc = self.get_or_load_swarm(swarm_id).await?;
 
-            let check_ready = |swarm: &SwarmSession| -> bool {
-                swarm.last_seq > since_seq
-                    || !swarm.pending_permissions.is_empty()
-                    || swarm.workers.iter().any(|w| w.status == "auth_required")
-            };
-
-            {
+            let effective_since = {
                 let guard = swarm_arc.lock().await;
-                if check_ready(&guard) {
-                    return Ok(build_wait_payload(&guard, since_seq, false));
+                let since = match since_seq {
+                    Some(s) => s,
+                    None => {
+                        if has_active_workers(&guard) {
+                            guard.last_seq
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if is_wait_ready(&guard, since, wait_for_idle, false) {
+                    return Ok(build_wait_payload(&guard, since, false));
                 }
-            }
+                since
+            };
 
             let deadline = Duration::from_secs(timeout_secs.clamp(1, 120));
             let wait_result = tokio::time::timeout(deadline, async {
                 loop {
                     match rx.recv().await {
                         Ok(ev) if ev.swarm_id == swarm_id => {
-                            if ev.seq > since_seq
-                                || matches!(
-                                    ev.reason.as_str(),
-                                    "worker" | "permission" | "auth" | "verification"
-                                )
-                            {
+                            let completion_event = matches!(
+                                ev.reason.as_str(),
+                                "worker" | "verification" | "permission" | "auth"
+                            );
+                            if wait_for_idle || ev.seq > effective_since || completion_event {
                                 let guard = swarm_arc.lock().await;
-                                if check_ready(&guard) || ev.reason == "worker" {
-                                    return build_wait_payload(&guard, since_seq, false);
+                                if is_wait_ready(
+                                    &guard,
+                                    effective_since,
+                                    wait_for_idle,
+                                    completion_event,
+                                ) {
+                                    return build_wait_payload(&guard, effective_since, false);
                                 }
                             }
                         }
                         Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let guard = swarm_arc.lock().await;
-                            if check_ready(&guard) {
-                                return build_wait_payload(&guard, since_seq, false);
+                            if is_wait_ready(&guard, effective_since, wait_for_idle, false) {
+                                return build_wait_payload(&guard, effective_since, false);
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             let guard = swarm_arc.lock().await;
-                            return build_wait_payload(&guard, since_seq, true);
+                            return build_wait_payload(&guard, effective_since, true);
                         }
                     }
                 }
@@ -1713,7 +1781,7 @@ impl CollabBroker {
                 Ok(payload) => Ok(payload),
                 Err(_) => {
                     let guard = swarm_arc.lock().await;
-                    Ok(build_wait_payload(&guard, since_seq, true))
+                    Ok(build_wait_payload(&guard, effective_since, true))
                 }
             }
         })
@@ -2417,36 +2485,6 @@ impl CollabBroker {
         Ok(handle)
     }
 
-    async fn build_unread_board_prompt(
-        &self,
-        swarm_id: &str,
-        worker_name: &str,
-        handle: &LiveWorkerHandle,
-        up_to_seq: u64,
-    ) -> String {
-        let last_seen = handle.last_seen_board_seq.load(Ordering::SeqCst);
-        let Ok(swarm_arc) = self.get_or_load_swarm(swarm_id).await else {
-            return format!("You were mentioned on the board (#{up_to_seq}). Please respond.");
-        };
-        let guard = swarm_arc.lock().await;
-        let unread: Vec<String> = guard
-            .board
-            .iter()
-            .filter(|m| m.seq > last_seen && m.seq <= up_to_seq)
-            .map(|m| format!("#{} {}: {}", m.seq, m.author, m.text))
-            .collect();
-        if unread.is_empty() {
-            format!(
-                "You (@{worker_name}) were mentioned on the shared board. Please review and respond."
-            )
-        } else {
-            format!(
-                "New shared board messages mentioning @{worker_name}:\n{}\n\nPlease review and reply concisely.",
-                unread.join("\n")
-            )
-        }
-    }
-
     fn execute_worker_turn<'a>(
         &'a self,
         swarm_id: String,
@@ -2564,6 +2602,7 @@ impl CollabBroker {
                 &recent_board,
                 is_initial_turn,
                 expected_gen,
+                &settings,
             )
             .await
         };
@@ -2573,7 +2612,14 @@ impl CollabBroker {
                 .then_some(worker_snap.allowed_paths.as_slice());
             let (changes, notice) = finish_turn_changes(baseline, allowed)
                 .await
-                .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+                .unwrap_or_else(|error| {
+                    warn!(
+                        swarm = %swarm_id,
+                        worker = %worker_name,
+                        "failed to compute worker turn file changes: {error}"
+                    );
+                    (Vec::new(), None)
+                });
             let mut swarm = swarm_arc.lock().await;
             if let Some(worker) = swarm
                 .workers
@@ -2642,6 +2688,7 @@ impl CollabBroker {
 
                 // If worker didn't already call `swarm_board_post` during the turn,
                 // post its final reply summary onto the board so Coordinator & peers see it!
+                let mut current_last_seq = last_seq;
                 if !handle.closed.load(Ordering::SeqCst)
                     && handle.posted_during_turn.load(Ordering::SeqCst) == 0
                 {
@@ -2655,7 +2702,7 @@ impl CollabBroker {
                         } else {
                             summary
                         };
-                        let _ = self
+                        match self
                             .post_board(CollabPostBoardRequest {
                                 swarm_id: swarm_id.clone(),
                                 author: Some(worker_name.clone()),
@@ -2663,13 +2710,25 @@ impl CollabBroker {
                                 reply_to_seq: None,
                                 wake_mentions: Some(true),
                             })
-                            .await;
-                    } else {
-                        self.notify_board(&swarm_id, last_seq, "worker");
+                            .await
+                        {
+                            Ok(posted) => {
+                                current_last_seq = posted.seq;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    swarm = %swarm_id,
+                                    worker = %worker_name,
+                                    "failed to auto-post worker summary to board: {err}"
+                                );
+                            }
+                        }
                     }
-                } else {
-                    self.notify_board(&swarm_id, last_seq, "worker");
                 }
+                // Always emit a "worker" completion signal after finalizing to idle so
+                // `wait_for_board(wait_for_idle = true)` can never miss a wakeup even if
+                // `post_board` failed or the caller passed a high `since_seq`.
+                self.notify_board(&swarm_id, current_last_seq, "worker");
             }
             Ok(TurnFinish::Cancelled) => {
                 let (updated_worker, removed_perms, last_seq) = {
@@ -2826,10 +2885,12 @@ impl CollabBroker {
                     .await
                     .map_err(Error::from)?;
 
+                let worker_full_access = worker_has_full_access(worker, settings);
                 let config_options = apply_requested_acp_options(
                     &existing.client,
                     &info.session_id,
                     worker,
+                    worker_full_access,
                     info.config_options,
                 )
                 .await;
@@ -2951,14 +3012,8 @@ impl CollabBroker {
             .build_worker_acp_mcp_server(swarm_id, &worker.name, &worker.cwd, settings)
             .await?;
 
-        let launch_cfg = AcpLaunchConfig {
-            command: handle.launch.executable.clone(),
-            args: handle.launch.base_args.clone(),
-            cwd: PathBuf::from(&worker.cwd),
-            env: handle.launch.env.clone(),
-            strip_parent_host_env: true,
-            is_antigravity: handle.launch.is_antigravity,
-        };
+        let worker_full_access = worker_has_full_access(worker, settings);
+        let launch_cfg = build_acp_launch_config(&handle.launch, &worker.cwd, worker_full_access);
 
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (perm_tx, perm_rx) = mpsc::unbounded_channel();
@@ -3038,8 +3093,14 @@ impl CollabBroker {
             }
         };
 
-        let config_options =
-            apply_requested_acp_options(&client, &session_id, worker, initial_options).await;
+        let config_options = apply_requested_acp_options(
+            &client,
+            &session_id,
+            worker,
+            worker_full_access,
+            initial_options,
+        )
+        .await;
 
         *handle.external_session_id.lock().unwrap() = Some(session_id.clone());
         self.update_worker_session_meta(
@@ -3397,6 +3458,7 @@ impl CollabBroker {
         recent_board: &[String],
         is_initial_turn: bool,
         expected_gen: u64,
+        settings: &CollabRuntimeSettings,
     ) -> Result<TurnFinish> {
         let prev_sid = if worker.clear_on_new_task {
             None
@@ -3410,85 +3472,19 @@ impl CollabBroker {
             format_turn_prompt(None, user_message, &[])
         };
 
-        let mut args: Vec<String> = Vec::new();
-        let mut preset_claude_sid: Option<String> = None;
-
-        match handle.launch.protocol.as_str() {
-            "native_codex" => {
-                if let Some(ref thread_id) = prev_sid {
-                    args.extend([
-                        "exec".into(),
-                        "resume".into(),
-                        thread_id.clone(),
-                        "--json".into(),
-                        "--skip-git-repo-check".into(),
-                    ]);
-                } else {
-                    let sandbox = if worker.write_allowed {
-                        "workspace-write"
-                    } else {
-                        "read-only"
-                    };
-                    args.push("exec".into());
-                    #[cfg(target_os = "windows")]
-                    args.extend(["-c".into(), "windows.sandbox=unelevated".into()]);
-                    args.extend([
-                        "--cd".into(),
-                        worker.cwd.clone(),
-                        "--sandbox".into(),
-                        sandbox.into(),
-                        "--json".into(),
-                        "--skip-git-repo-check".into(),
-                    ]);
-                }
-                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
-                    args.extend(["--model".into(), model.into()]);
-                }
-                // `-` tells Codex CLI to read prompt from stdin (avoids Windows 32KB CLI limit!).
-                args.push("-".into());
-            }
-            "native_claude" => {
-                let perm_mode = worker.mode.as_deref().filter(|s| !s.is_empty()).unwrap_or(
-                    if worker.write_allowed {
-                        "acceptEdits"
-                    } else {
-                        "plan"
-                    },
-                );
-                args.extend([
-                    "-p".into(),
-                    "--output-format".into(),
-                    "stream-json".into(),
-                    "--verbose".into(),
-                    "--permission-mode".into(),
-                    perm_mode.into(),
-                ]);
-                if let Some(ref sid) = prev_sid {
-                    args.extend(["--resume".into(), sid.clone()]);
-                } else {
-                    let sid = Uuid::new_v4().to_string();
-                    args.extend(["--session-id".into(), sid.clone()]);
-                    preset_claude_sid = Some(sid);
-                }
-                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
-                    args.extend(["--model".into(), model.into()]);
-                }
-            }
-            "native_opencode" => {
-                args.extend(["run".into(), "--format".into(), "json".into()]);
-                if let Some(ref sid) = prev_sid {
-                    args.extend(["--session".into(), sid.clone()]);
-                }
-                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
-                    args.extend(["--model".into(), model.into()]);
-                }
-            }
-            other => {
-                return Err(Error::Other(format!(
-                    "unsupported native worker protocol: {other}"
-                )));
-            }
-        }
+        let preset_claude_sid = if handle.launch.protocol == "native_claude" && prev_sid.is_none() {
+            Some(Uuid::new_v4().to_string())
+        } else {
+            None
+        };
+        let worker_full_access = worker_has_full_access(worker, settings);
+        let args = build_native_worker_args(
+            &handle.launch.protocol,
+            worker,
+            prev_sid.as_deref(),
+            worker_full_access,
+            preset_claude_sid.as_deref(),
+        )?;
 
         if let Some(sid) = preset_claude_sid {
             handle.record_claude_session(sid.clone());
@@ -4120,6 +4116,247 @@ enum TurnFinish {
 // Standalone Helpers
 // ---------------------------------------------------------------------------
 
+fn format_unread_board_prompt(
+    board: &[BoardMessage],
+    worker_name: &str,
+    last_seen: u64,
+    up_to_seq: u64,
+) -> String {
+    let unread: Vec<String> = board
+        .iter()
+        .filter(|m| m.seq > last_seen && m.seq <= up_to_seq)
+        .map(|m| format!("#{} {}: {}", m.seq, m.author, m.text))
+        .collect();
+    if unread.is_empty() {
+        format!(
+            "You (@{worker_name}) were mentioned on the shared board. Please review and respond."
+        )
+    } else {
+        format!(
+            "New shared board messages mentioning @{worker_name}:\n{}\n\nPlease review and reply concisely.",
+            unread.join("\n")
+        )
+    }
+}
+
+fn resolve_worker_policy(
+    settings: &CollabRuntimeSettings,
+    req_write_allowed: Option<bool>,
+    req_permission_policy: Option<&str>,
+) -> EffectiveCollabPolicy {
+    let effective = settings.resolve_effective_policy();
+    let explicit_policy = req_permission_policy
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "follow_session");
+    let mut permission_policy = explicit_policy
+        .map(str::to_string)
+        .unwrap_or_else(|| effective.permission_policy.clone());
+    let write_allowed = if permission_policy == "read_only" {
+        false
+    } else {
+        req_write_allowed.unwrap_or(effective.write_allowed)
+    };
+    if !write_allowed {
+        permission_policy = "read_only".to_string();
+    }
+    let full_access =
+        effective.full_access && write_allowed && permission_policy == "auto_allow";
+    EffectiveCollabPolicy {
+        write_allowed,
+        permission_policy,
+        full_access,
+    }
+}
+
+fn worker_has_full_access(worker: &SwarmWorker, settings: &CollabRuntimeSettings) -> bool {
+    let effective = settings.resolve_effective_policy();
+    effective.full_access && worker.write_allowed && worker.permission_policy == "auto_allow"
+}
+
+fn build_acp_launch_config(
+    launch: &ResolvedProviderLaunch,
+    worker_cwd: &str,
+    worker_full_access: bool,
+) -> AcpLaunchConfig {
+    let mut args = launch.base_args.clone();
+    if launch.is_antigravity
+        && worker_full_access
+        && !args.iter().any(|arg| arg == "--dangerously-skip-permissions")
+    {
+        args.push("--dangerously-skip-permissions".into());
+    }
+    AcpLaunchConfig {
+        command: launch.executable.clone(),
+        args,
+        cwd: PathBuf::from(worker_cwd),
+        env: launch.env.clone(),
+        strip_parent_host_env: true,
+        is_antigravity: launch.is_antigravity,
+    }
+}
+
+fn build_native_worker_args(
+    protocol: &str,
+    worker: &SwarmWorker,
+    prev_sid: Option<&str>,
+    worker_full_access: bool,
+    new_claude_sid: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut args: Vec<String> = Vec::new();
+    match protocol {
+        "native_codex" => {
+            if let Some(thread_id) = prev_sid {
+                args.extend(["exec".into(), "resume".into()]);
+                if worker_full_access {
+                    args.push("--dangerously-bypass-approvals-and-sandbox".into());
+                }
+                args.extend(["--json".into(), "--skip-git-repo-check".into()]);
+                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.extend(["--model".into(), model.into()]);
+                }
+                args.push(thread_id.to_string());
+                // `-` tells Codex CLI to read prompt from stdin (avoids Windows 32KB CLI limit!).
+                args.push("-".into());
+            } else {
+                args.push("exec".into());
+                if worker_full_access {
+                    args.extend([
+                        "--cd".into(),
+                        worker.cwd.clone(),
+                        "--dangerously-bypass-approvals-and-sandbox".into(),
+                        "--json".into(),
+                        "--skip-git-repo-check".into(),
+                    ]);
+                } else {
+                    let sandbox = if worker.write_allowed && worker.permission_policy != "read_only"
+                    {
+                        "workspace-write"
+                    } else {
+                        "read-only"
+                    };
+                    #[cfg(target_os = "windows")]
+                    args.extend(["-c".into(), "windows.sandbox=unelevated".into()]);
+                    args.extend([
+                        "--cd".into(),
+                        worker.cwd.clone(),
+                        "--sandbox".into(),
+                        sandbox.into(),
+                        "--json".into(),
+                        "--skip-git-repo-check".into(),
+                    ]);
+                }
+                if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.extend(["--model".into(), model.into()]);
+                }
+                // `-` tells Codex CLI to read prompt from stdin (avoids Windows 32KB CLI limit!).
+                args.push("-".into());
+            }
+        }
+        "native_claude" => {
+            let perm_mode = worker
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !worker.write_allowed || worker.permission_policy == "read_only" {
+                        "plan"
+                    } else if worker_full_access {
+                        "bypassPermissions"
+                    } else {
+                        "acceptEdits"
+                    }
+                });
+            args.extend([
+                "-p".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--permission-mode".into(),
+                perm_mode.into(),
+            ]);
+            if let Some(sid) = prev_sid {
+                args.extend(["--resume".into(), sid.to_string()]);
+            } else if let Some(sid) = new_claude_sid {
+                args.extend(["--session-id".into(), sid.to_string()]);
+            }
+            if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                args.extend(["--model".into(), model.into()]);
+            }
+        }
+        "native_opencode" => {
+            args.extend(["run".into(), "--format".into(), "json".into()]);
+            if let Some(sid) = prev_sid {
+                args.extend(["--session".into(), sid.to_string()]);
+            }
+            if let Some(model) = worker.model.as_deref().filter(|s| !s.is_empty()) {
+                args.extend(["--model".into(), model.into()]);
+            }
+        }
+        other => {
+            return Err(Error::Other(format!(
+                "unsupported native worker protocol: {other}"
+            )));
+        }
+    }
+    Ok(args)
+}
+
+fn has_active_workers(swarm: &SwarmSession) -> bool {
+    swarm
+        .workers
+        .iter()
+        .any(|w| matches!(w.status.as_str(), "starting" | "working"))
+}
+
+fn swarm_needs_attention(swarm: &SwarmSession) -> bool {
+    !swarm.pending_permissions.is_empty()
+        || swarm.workers.iter().any(|w| w.status == "auth_required")
+}
+
+fn is_wait_ready(
+    swarm: &SwarmSession,
+    since_seq: u64,
+    wait_for_idle: bool,
+    completion_event: bool,
+) -> bool {
+    if swarm_needs_attention(swarm) {
+        return true;
+    }
+    let active = has_active_workers(swarm);
+    if wait_for_idle {
+        return !active;
+    }
+    if completion_event {
+        return true;
+    }
+    if swarm
+        .board
+        .iter()
+        .any(|m| m.seq > since_seq && m.author != "coordinator")
+    {
+        return true;
+    }
+    !active && swarm.board.iter().any(|m| m.seq > since_seq)
+}
+
+fn build_workflow_hint(settings: &CollabRuntimeSettings) -> String {
+    let effective = settings.resolve_effective_policy();
+    let perm_summary = if effective.full_access {
+        "Full-access session: coding workers inherit writeAllowed=true & auto_allow (full CLI/ACP access) by default."
+    } else if effective.write_allowed && effective.permission_policy == "auto_allow" {
+        "Auto-edit session: coding workers inherit writeAllowed=true & auto_allow within their assigned paths."
+    } else if effective.write_allowed {
+        "Write-capable session (ask_user): coding workers default to writeAllowed=true with user confirmation on sensitive actions."
+    } else {
+        "Read-only / plan mode: workers default to writeAllowed=false & read_only for analysis and review only."
+    };
+    format!(
+        "{perm_summary} Router-Worker loop: split disjoint file scopes -> dispatch parallel workers via swarm_add_worker -> wait quietly with swarm_wait(waitForIdle=true) -> independently review diffs & run swarm_verify -> challenge defects via swarm_send(challenge=true, max {} rounds) -> deliver.",
+        settings.max_challenge_rounds
+    )
+}
+
 fn automatic_permission(policy: &str, write_allowed: bool, kind: Option<&str>) -> Option<bool> {
     let read_only = matches!(kind, Some("read" | "search" | "think"));
     if !read_only && (!write_allowed || policy == "read_only") {
@@ -4160,16 +4397,57 @@ async fn teardown_worker_handle(handle: Arc<LiveWorkerHandle>, worker_cwd: &str)
     }
 }
 
+fn select_default_acp_mode(
+    worker: &SwarmWorker,
+    worker_full_access: bool,
+    current: &[WorkerConfigOption],
+) -> Option<String> {
+    let mode_opt = current
+        .iter()
+        .find(|o| o.id == "mode" || o.category.as_deref() == Some("mode"))?;
+    let has_option = |val: &str| mode_opt.options.iter().any(|choice| choice.value == val);
+
+    let desired = if !worker.write_allowed || worker.permission_policy == "read_only" {
+        has_option("plan").then_some("plan")
+    } else if worker_full_access {
+        if has_option("auto") {
+            Some("auto")
+        } else if has_option("accept-edits") {
+            Some("accept-edits")
+        } else {
+            None
+        }
+    } else if worker.permission_policy == "auto_allow" {
+        has_option("accept-edits").then_some("accept-edits")
+    } else {
+        None
+    }?;
+
+    if mode_opt.current_value == desired {
+        return None;
+    }
+    Some(desired.to_string())
+}
+
 async fn apply_requested_acp_options(
     client: &AcpClient,
     session_id: &str,
     worker: &SwarmWorker,
+    worker_full_access: bool,
     mut current: Vec<WorkerConfigOption>,
 ) -> Vec<WorkerConfigOption> {
+    let explicit_mode = worker
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let desired_mode =
+        explicit_mode.or_else(|| select_default_acp_mode(worker, worker_full_access, &current));
     let pairs: [(&str, Option<&str>); 3] = [
         ("model", worker.model.as_deref()),
         ("thought_level", worker.thought_level.as_deref()),
-        ("mode", worker.mode.as_deref()),
+        ("mode", desired_mode.as_deref()),
     ];
     for (config_id, desired) in pairs {
         let Some(val) = desired.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -4362,21 +4640,34 @@ fn build_worker_system_contract(
     worker: &SwarmWorker,
     has_board_mcp: bool,
 ) -> String {
-    let allowed = if worker.allowed_paths.is_empty() {
-        "(read-only)".to_string()
+    let ownership = if !worker.write_allowed {
+        "read-only (do not modify files)".to_string()
+    } else if worker.allowed_paths.is_empty()
+        || (worker.allowed_paths.len() == 1 && worker.allowed_paths[0] == ".")
+    {
+        "entire workspace (scoped to assigned responsibility)".to_string()
     } else {
         worker.allowed_paths.join(", ")
     };
-    let mcp_note = if has_board_mcp {
-        "You have MCP tools `swarm_status`, `swarm_board_read`, and `swarm_board_post` to coordinate with `@coordinator` and peer workers using tags `[STATUS]`, `[RESULT]`, `[DONE]`, `[QUESTION]`, `[CHALLENGE]`, `[DECISION]`. Do NOT attempt to spawn sub-workers."
+
+    let execution_rule = if worker.write_allowed {
+        "Complete your assigned coding or review work directly within your ownership scope. Do not modify files outside your assigned scope."
     } else {
-        "Reply concisely with concrete findings, file paths, and verification notes. You can address `@coordinator` or peer `@<worker>` and use tags `[RESULT]`, `[DONE]`, `[QUESTION]`, `[CHALLENGE]`, `[DECISION]`."
+        "Complete your assigned reading, analysis, or review without modifying workspace files."
     };
+
+    let reporting_note = if has_board_mcp {
+        "Use `swarm_board_post` only when you have a meaningful result or blocker (avoid status chatter). Start your final report to `@coordinator` with `[RESULT]` (listing changed files, key decisions, and verification results) or `[QUESTION]` if blocked. You may also use `swarm_board_read` / `swarm_status`. Do NOT attempt to spawn sub-workers."
+    } else {
+        "Avoid unnecessary chatter. Start your final reply to `@coordinator` with `[RESULT]` summarizing changed files, key decisions, and verification results (or `[QUESTION]` if blocked)."
+    };
+
     format!(
-        "You are worker `@{}` (role: {}) inside Claudinal Swarm \"{}\" (`{}`).\n\
+        "You are worker `@{}` (role: {}) in a Router-Worker Claudinal Swarm \"{}\" (`{}`).\n\
          Swarm goal: {}\n\
          Workspace: `{}` (mode: {})\n\
-         Write allowed: {} | Allowed paths: {}\n\
+         Write allowed: {} | Ownership scope: {}\n\
+         {}\n\
          {}\n\
          Report failures honestly and never claim unverified results.",
         worker.name,
@@ -4387,8 +4678,9 @@ fn build_worker_system_contract(
         worker.cwd,
         worker.workspace_mode,
         worker.write_allowed,
-        allowed,
-        mcp_note,
+        ownership,
+        execution_rule,
+        reporting_note,
     )
 }
 
@@ -4460,6 +4752,7 @@ fn build_wait_payload(swarm: &SwarmSession, since_seq: u64, timed_out: bool) -> 
         "newMessages": new_messages,
         "workersSummary": summarize_workers(&swarm.workers),
         "pendingPermissions": swarm.pending_permissions,
+        "allWorkersIdle": !has_active_workers(swarm),
         "timedOut": timed_out
     })
 }
@@ -4829,7 +5122,7 @@ mod tests {
         let sw_id_wait = swarm.id.clone();
         let wait_task = tokio::spawn(async move {
             broker_for_wait
-                .wait_for_board(&sw_id_wait, before_seq, 10)
+                .wait_for_board(&sw_id_wait, Some(before_seq), false, 10)
                 .await
                 .unwrap()
         });
@@ -5557,5 +5850,633 @@ mod tests {
         broker.shutdown_sync();
         assert!(broker.inner.live_workers.is_empty());
         assert!(broker.inner.pending_permissions.is_empty());
+    }
+
+    fn sample_worker(write_allowed: bool, permission_policy: &str, mode: Option<&str>) -> SwarmWorker {
+        SwarmWorker {
+            id: "w-1".into(),
+            name: "coder".into(),
+            role: "Coder".into(),
+            provider: "codex".into(),
+            protocol: "native_codex".into(),
+            model: None,
+            thought_level: None,
+            mode: mode.map(str::to_string),
+            workspace_mode: "inherit".into(),
+            cwd: "/workspace/demo".into(),
+            worktree_branch: None,
+            write_allowed,
+            allowed_paths: if write_allowed { vec![".".into()] } else { vec![] },
+            permission_policy: permission_policy.into(),
+            permission_caveat: None,
+            clear_on_new_task: false,
+            status: "starting".into(),
+            external_session_id: None,
+            config_options: Vec::new(),
+            entries: Vec::new(),
+            changed_files: Vec::new(),
+            change_notice: None,
+            challenge_round: 0,
+            usage: None,
+            last_summary: None,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn full_access_and_policy_alignment_for_acp_codex_and_claude() {
+        // 1) resolve_worker_policy respects plan/read_only and follow_session inheritance.
+        let mut full_settings = CollabRuntimeSettings::default();
+        full_settings.default_permission_policy = "follow_session".into();
+        full_settings.session_permission_mode = Some("fullAccess".into());
+
+        let inherited = resolve_worker_policy(&full_settings, None, None);
+        assert_eq!(
+            inherited,
+            EffectiveCollabPolicy {
+                write_allowed: true,
+                permission_policy: "auto_allow".into(),
+                full_access: true,
+            }
+        );
+
+        let follow_explicit = resolve_worker_policy(&full_settings, None, Some("follow_session"));
+        assert_eq!(follow_explicit, inherited);
+
+        // Explicit write_allowed=false normalizes to read_only even under ask_user so read-only
+        // workers never prompt for harmless read/search/think tools.
+        let ro_override = resolve_worker_policy(&full_settings, Some(false), None);
+        assert_eq!(
+            ro_override,
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+        let ro_ask_user = resolve_worker_policy(&full_settings, Some(false), Some("ask_user"));
+        assert_eq!(
+            ro_ask_user,
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+
+        // In plan mode, write_allowed=Some(true) WITHOUT overriding permission_policy stays read-only.
+        let mut plan_settings = CollabRuntimeSettings::default();
+        plan_settings.session_permission_mode = Some("plan".into());
+        assert_eq!(
+            resolve_worker_policy(&plan_settings, Some(true), None),
+            EffectiveCollabPolicy {
+                write_allowed: false,
+                permission_policy: "read_only".into(),
+                full_access: false,
+            }
+        );
+
+        // 2) Antigravity ACP gets `--dangerously-skip-permissions` iff worker_full_access is true (and never duplicated).
+        let agy_launch = ResolvedProviderLaunch {
+            id: "antigravity".into(),
+            label: "Antigravity".into(),
+            protocol: "acp".into(),
+            executable: PathBuf::from("agy"),
+            base_args: vec!["acp".into()],
+            env: HashMap::new(),
+            is_antigravity: true,
+            permission_caveat: None,
+        };
+        let cfg_full = build_acp_launch_config(&agy_launch, "/workspace/demo", true);
+        assert_eq!(
+            cfg_full.args,
+            vec!["acp", "--dangerously-skip-permissions"]
+        );
+        let cfg_normal = build_acp_launch_config(&agy_launch, "/workspace/demo", false);
+        assert_eq!(cfg_normal.args, vec!["acp"]);
+
+        let mut agy_already = agy_launch.clone();
+        agy_already.base_args.push("--dangerously-skip-permissions".into());
+        let cfg_dedup = build_acp_launch_config(&agy_already, "/workspace/demo", true);
+        assert_eq!(
+            cfg_dedup.args,
+            vec!["acp", "--dangerously-skip-permissions"]
+        );
+
+        // Non-antigravity ACP does NOT get `--dangerously-skip-permissions`.
+        let mut other_acp = agy_launch.clone();
+        other_acp.is_antigravity = false;
+        assert_eq!(
+            build_acp_launch_config(&other_acp, "/workspace/demo", true).args,
+            vec!["acp"]
+        );
+
+        // 3) ACP auto-mode selection picks plan / auto / accept-edits / default accurately.
+        let advertised_all = vec![WorkerConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            category: Some("mode".into()),
+            current_value: "default".into(),
+            options: vec![
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                },
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "plan".into(),
+                    name: "Plan".into(),
+                    description: None,
+                },
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "accept-edits".into(),
+                    name: "Accept Edits".into(),
+                    description: None,
+                },
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "auto".into(),
+                    name: "Auto".into(),
+                    description: None,
+                },
+            ],
+        }];
+        let advertised_no_auto = vec![WorkerConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            category: Some("mode".into()),
+            current_value: "default".into(),
+            options: vec![
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                },
+                crate::collab::types::WorkerConfigOptionChoice {
+                    value: "accept-edits".into(),
+                    name: "Accept Edits".into(),
+                    description: None,
+                },
+            ],
+        }];
+        assert_eq!(
+            select_default_acp_mode(&sample_worker(false, "read_only", None), false, &advertised_all),
+            Some("plan".into())
+        );
+        assert_eq!(
+            select_default_acp_mode(&sample_worker(true, "auto_allow", None), true, &advertised_all),
+            Some("auto".into())
+        );
+        assert_eq!(
+            select_default_acp_mode(&sample_worker(true, "auto_allow", None), true, &advertised_no_auto),
+            Some("accept-edits".into())
+        );
+        assert_eq!(
+            select_default_acp_mode(&sample_worker(true, "auto_allow", None), false, &advertised_all),
+            Some("accept-edits".into())
+        );
+        assert_eq!(
+            select_default_acp_mode(&sample_worker(true, "ask_user", None), false, &advertised_all),
+            None
+        );
+
+        // 4) Native Codex: full-access passes `--dangerously-bypass-approvals-and-sandbox` (no `--sandbox` / `-c`) on BOTH exec and resume!
+        let w_full = sample_worker(true, "auto_allow", None);
+        let codex_full_exec =
+            build_native_worker_args("native_codex", &w_full, None, true, None).unwrap();
+        assert!(codex_full_exec.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(!codex_full_exec.contains(&"--sandbox".to_string()));
+        assert!(!codex_full_exec.contains(&"windows.sandbox=unelevated".to_string()));
+
+        let codex_full_resume =
+            build_native_worker_args("native_codex", &w_full, Some("thread-9"), true, None)
+                .unwrap();
+        assert_eq!(&codex_full_resume[0..2], &["exec", "resume"]);
+        assert!(codex_full_resume.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(codex_full_resume.contains(&"thread-9".to_string()));
+        assert!(!codex_full_resume.contains(&"--sandbox".to_string()));
+
+        // Non-full-access Codex uses workspace-write vs read-only sandbox.
+        let codex_write_exec =
+            build_native_worker_args("native_codex", &w_full, None, false, None).unwrap();
+        assert!(!codex_write_exec.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        let sandbox_pos = codex_write_exec.iter().position(|a| a == "--sandbox").unwrap();
+        assert_eq!(codex_write_exec[sandbox_pos + 1], "workspace-write");
+
+        let w_ro = sample_worker(false, "read_only", None);
+        let codex_ro_exec =
+            build_native_worker_args("native_codex", &w_ro, None, false, None).unwrap();
+        let ro_pos = codex_ro_exec.iter().position(|a| a == "--sandbox").unwrap();
+        assert_eq!(codex_ro_exec[ro_pos + 1], "read-only");
+
+        // 5) Native Claude: full-access -> bypassPermissions, write -> acceptEdits, read-only -> plan.
+        let claude_full =
+            build_native_worker_args("native_claude", &w_full, None, true, Some("sid-1")).unwrap();
+        let pm = claude_full.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(claude_full[pm + 1], "bypassPermissions");
+
+        let claude_edits =
+            build_native_worker_args("native_claude", &w_full, None, false, Some("sid-1")).unwrap();
+        let pm = claude_edits.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(claude_edits[pm + 1], "acceptEdits");
+
+        let claude_plan =
+            build_native_worker_args("native_claude", &w_ro, None, false, Some("sid-1")).unwrap();
+        let pm = claude_plan.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(claude_plan[pm + 1], "plan");
+
+        // Explicit worker.mode overrides automatic selection.
+        let w_explicit = sample_worker(true, "auto_allow", Some("default"));
+        let claude_explicit =
+            build_native_worker_args("native_claude", &w_explicit, None, true, Some("sid-1"))
+                .unwrap();
+        let pm = claude_explicit.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(claude_explicit[pm + 1], "default");
+    }
+
+    #[tokio::test]
+    async fn broker_dispatch_mentions_tags_and_wait_for_idle_parallel_workers() {
+        let tmp = TempDir::new("claudinal-broker-dispatch-wait");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let mut settings = mock_acp_settings("mock-acp", "normal");
+        settings.default_permission_policy = "follow_session".into();
+        settings.session_permission_mode = Some("bypassPermissions".into());
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Router Worker Sync".into(),
+                goal: "Test clean dispatch tags & wait_for_idle".into(),
+                claude_session_id: None,
+                mode: Some("parallel_write".into()),
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // Dispatch two parallel workers whose briefs contain `[RESULT]` and `@coordinator` inside prose!
+        let brief_a =
+            "请审查并重构前端组件，完成后把结论作为 [RESULT] 发到 board 并通知 @coordinator";
+        let brief_b =
+            "请实现后端接口并运行测试，完成后用 @coordinator [RESULT] 汇报变更路径";
+
+        let (snap_a, snap_b) = tokio::join!(
+            broker.add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "copy-auditor".into(),
+                    role: "Auditor".into(),
+                    provider: "mock-acp".into(),
+                    brief: brief_a.into(),
+                    workspace_mode: None,
+                    write_allowed: None,
+                    allowed_paths: None,
+                    permission_policy: None,
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None
+            ),
+            broker.add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "backend-coder".into(),
+                    role: "Backend".into(),
+                    provider: "mock-acp".into(),
+                    brief: brief_b.into(),
+                    workspace_mode: None,
+                    write_allowed: None,
+                    allowed_paths: None,
+                    permission_policy: None,
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None
+            ),
+        );
+        let snap_a = snap_a.unwrap();
+        let _snap_b = snap_b.unwrap();
+
+        // Both workers inherit bypassPermissions -> write_allowed=true, permission_policy=auto_allow.
+        let auditor = snap_a
+            .workers
+            .iter()
+            .find(|w| w.name == "copy-auditor")
+            .unwrap();
+        assert!(auditor.write_allowed);
+        assert_eq!(auditor.permission_policy, "auto_allow");
+
+        // Coordinator's dispatch posts MUST have mentions == [worker_name] and tags == []!
+        let current = broker.read_swarm(&swarm.id).await.unwrap();
+        let dispatch_a = current
+            .board
+            .iter()
+            .find(|m| m.author == "coordinator" && m.text.contains("copy-auditor"))
+            .unwrap();
+        assert_eq!(dispatch_a.mentions, vec!["copy-auditor"]);
+        assert!(
+            dispatch_a.tags.is_empty(),
+            "task dispatch must never get a [RESULT] tag from body prose: {:?}",
+            dispatch_a.tags
+        );
+        let dispatch_b = current
+            .board
+            .iter()
+            .find(|m| m.author == "coordinator" && m.text.contains("backend-coder"))
+            .unwrap();
+        assert_eq!(dispatch_b.mentions, vec!["backend-coder"]);
+        assert!(dispatch_b.tags.is_empty());
+
+        // wait_for_board(since_seq = None, wait_for_idle = true) waits until BOTH parallel workers finish
+        // and does NOT wake prematurely on coordinator's own dispatches!
+        let waited = tokio::time::timeout(
+            Duration::from_secs(15),
+            broker.wait_for_board(&swarm.id, None, true, 15),
+        )
+        .await
+        .expect("wait_for_board(wait_for_idle=true) should complete cleanly")
+        .unwrap();
+        assert_eq!(waited["timedOut"], json!(false));
+        assert_eq!(waited["allWorkersIdle"], json!(true));
+        let workers = waited["workersSummary"].as_array().unwrap();
+        assert_eq!(workers.len(), 2);
+        assert!(
+            workers.iter().all(|w| w["status"] == json!("idle")),
+            "every worker must be idle when wait_for_idle returns: {workers:?}"
+        );
+
+        let final_swarm = broker.read_swarm(&swarm.id).await.unwrap();
+        assert!(final_swarm
+            .board
+            .iter()
+            .any(|m| m.author == "copy-auditor" && m.tags.contains(&"RESULT".to_string())));
+        assert!(final_swarm
+            .board
+            .iter()
+            .any(|m| m.author == "backend-coder" && m.tags.contains(&"RESULT".to_string())));
+
+        // send_to_worker keeps mentions == [worker_name] and ignores mid-prose [RESULT] / @coordinator.
+        let after_send = broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "copy-auditor".into(),
+                message: "请补充测试，完成后发 [RESULT] 给 @coordinator".into(),
+                challenge: Some(false),
+            })
+            .await
+            .unwrap();
+        let send_msg = after_send.board.last().unwrap();
+        assert_eq!(send_msg.mentions, vec!["copy-auditor"]);
+        assert!(send_msg.tags.is_empty());
+        wait_worker_status(&broker, &swarm.id, "copy-auditor", &["idle"]).await;
+
+        // Challenge sets tags == ["CHALLENGE"] and mentions == [worker_name].
+        let after_challenge = broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "copy-auditor".into(),
+                message: "请修复第 42 行空指针，完成后发 [RESULT] 给 @coordinator".into(),
+                challenge: Some(true),
+            })
+            .await
+            .unwrap();
+        let challenge_msg = after_challenge.board.last().unwrap();
+        assert_eq!(challenge_msg.mentions, vec!["copy-auditor"]);
+        assert_eq!(challenge_msg.tags, vec!["CHALLENGE"]);
+        wait_worker_status(&broker, &swarm.id, "copy-auditor", &["idle"]).await;
+
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_board_with_none_since_does_not_wake_on_coordinator_dispatch_alone() {
+        let tmp = TempDir::new("claudinal-broker-wait-none");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        // Use permission_approve + ask_user so worker starts and blocks until permission arrives.
+        let mut settings = mock_acp_settings("perm-mock", "permission_approve");
+        settings.default_permission_policy = "ask_user".into();
+        settings.allow_writes = true;
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "No Premature Wake".into(),
+                goal: "Verify coordinator dispatch doesn't prematurely satisfy wait".into(),
+                claude_session_id: None,
+                mode: None,
+                max_workers: Some(4),
+                max_challenge_rounds: Some(2),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        // Dispatch worker -> creates seq #1 authored by coordinator, worker status == "starting".
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "blocker".into(),
+                    role: "Builder".into(),
+                    provider: "perm-mock".into(),
+                    brief: "Run gated command".into(),
+                    workspace_mode: None,
+                    write_allowed: Some(true),
+                    allowed_paths: None,
+                    permission_policy: Some("ask_user".into()),
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Wait with `since_seq = None, wait_for_idle = false`: MUST wait past coordinator's #1
+        // until the permission request arrives (needs_attention)!
+        let waited = tokio::time::timeout(
+            Duration::from_secs(10),
+            broker.wait_for_board(&swarm.id, None, false, 10),
+        )
+        .await
+        .expect("wait_for_board should wake when permission prompt needs attention")
+        .unwrap();
+        assert_eq!(waited["timedOut"], json!(false));
+        assert_eq!(
+            waited["pendingPermissions"].as_array().unwrap().len(),
+            1,
+            "wait must not return before worker posts or needs attention; payload={waited}"
+        );
+
+        broker.shutdown().await;
+    }
+
+    #[test]
+    fn worker_system_contract_reflects_router_worker_boundaries() {
+        let w_all = sample_worker(true, "auto_allow", None);
+        let contract_all =
+            build_worker_system_contract("sw-1", "Refactor", "Ship v2", &w_all, true);
+        assert!(contract_all.contains("entire workspace (scoped to assigned responsibility)"));
+        assert!(contract_all.contains("[RESULT]"));
+        assert!(contract_all.contains("[QUESTION]"));
+
+        let mut w_scoped = sample_worker(true, "auto_allow", None);
+        w_scoped.allowed_paths = vec!["src-tauri/src/collab".into()];
+        let contract_scoped =
+            build_worker_system_contract("sw-1", "Refactor", "Ship v2", &w_scoped, false);
+        assert!(contract_scoped.contains("src-tauri/src/collab"));
+        assert!(contract_scoped.contains("@coordinator"));
+
+        let w_ro = sample_worker(false, "read_only", None);
+        let contract_ro =
+            build_worker_system_contract("sw-1", "Audit", "Review", &w_ro, true);
+        assert!(contract_ro.contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn send_to_worker_challenge_and_post_board_wake_block_wait_for_idle_until_turn_completes()
+    {
+        let tmp = TempDir::new("claudinal-broker-challenge-wait-idle");
+        let work_dir = tmp.0.join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let broker = CollabBroker::new_in(tmp.0.join("store"));
+
+        let mut settings = mock_acp_settings("mock-acp", "normal");
+        settings.default_permission_policy = "follow_session".into();
+        settings.session_permission_mode = Some("bypassPermissions".into());
+
+        let swarm = broker
+            .create_swarm(CollabCreateSwarmRequest {
+                cwd: work_dir.display().to_string(),
+                title: "Challenge Wait Sync".into(),
+                goal: "Verify wait_for_idle waits after send_to_worker and post_board wakes".into(),
+                claude_session_id: None,
+                mode: Some("parallel_write".into()),
+                max_workers: Some(4),
+                max_challenge_rounds: Some(3),
+                settings: Some(settings),
+            })
+            .await
+            .unwrap();
+
+        broker
+            .add_worker(
+                CollabAddWorkerRequest {
+                    swarm_id: swarm.id.clone(),
+                    name: "coder".into(),
+                    role: "Coder".into(),
+                    provider: "mock-acp".into(),
+                    brief: "Initial implementation".into(),
+                    workspace_mode: None,
+                    write_allowed: None,
+                    allowed_paths: None,
+                    permission_policy: None,
+                    model: None,
+                    thought_level: None,
+                    mode: None,
+                    clear_on_new_task: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let initial_wait = tokio::time::timeout(
+            Duration::from_secs(15),
+            broker.wait_for_board(&swarm.id, None, true, 15),
+        )
+        .await
+        .expect("initial wait_for_idle should finish")
+        .unwrap();
+        assert_eq!(initial_wait["timedOut"], json!(false));
+        assert_eq!(initial_wait["allWorkersIdle"], json!(true));
+
+        // 1) Immediately follow `send_to_worker(challenge=true)` with `wait_for_board(None, true, 15)`:
+        // worker MUST already be "starting"/"working" when `send_to_worker` returns, so
+        // `wait_for_board` MUST NOT return early before the challenge turn posts its new result!
+        let after_challenge = broker
+            .send_to_worker(CollabSendWorkerRequest {
+                swarm_id: swarm.id.clone(),
+                worker_name: "coder".into(),
+                message: "Fix edge case on line 42".into(),
+                challenge: Some(true),
+            })
+            .await
+            .unwrap();
+        let challenge_seq = after_challenge.last_seq;
+        let challenge_worker = after_challenge
+            .workers
+            .iter()
+            .find(|w| w.name == "coder")
+            .unwrap();
+        assert!(
+            matches!(challenge_worker.status.as_str(), "starting" | "working"),
+            "send_to_worker must transition idle worker to starting/working synchronously, got {}",
+            challenge_worker.status
+        );
+
+        let waited_challenge = tokio::time::timeout(
+            Duration::from_secs(15),
+            broker.wait_for_board(&swarm.id, None, true, 15),
+        )
+        .await
+        .expect("wait_for_idle after challenge should complete")
+        .unwrap();
+        assert_eq!(waited_challenge["timedOut"], json!(false));
+        assert_eq!(waited_challenge["allWorkersIdle"], json!(true));
+        assert!(
+            waited_challenge["lastSeq"].as_u64().unwrap() > challenge_seq,
+            "wait_for_idle returned prematurely before challenge worker turn finished: {waited_challenge}"
+        );
+        assert!(
+            waited_challenge["newMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["author"] == json!("coder") && m["seq"].as_u64().unwrap() > challenge_seq),
+            "expected coder's post-challenge reply in newMessages: {waited_challenge}"
+        );
+
+        // 2) Same guarantee for `post_board` waking an idle worker via `@mention`!
+        let mention_msg = broker
+            .post_board(CollabPostBoardRequest {
+                swarm_id: swarm.id.clone(),
+                author: Some("user".into()),
+                text: "@coder [QUESTION] Double check error handling".into(),
+                reply_to_seq: None,
+                wake_mentions: Some(true),
+            })
+            .await
+            .unwrap();
+
+        let waited_mention = tokio::time::timeout(
+            Duration::from_secs(15),
+            broker.wait_for_board(&swarm.id, None, true, 15),
+        )
+        .await
+        .expect("wait_for_idle after @mention wake should complete")
+        .unwrap();
+        assert_eq!(waited_mention["timedOut"], json!(false));
+        assert_eq!(waited_mention["allWorkersIdle"], json!(true));
+        assert!(
+            waited_mention["lastSeq"].as_u64().unwrap() > mention_msg.seq,
+            "wait_for_idle returned prematurely before @mention-woken turn finished: {waited_mention}"
+        );
+
+        broker.shutdown().await;
     }
 }

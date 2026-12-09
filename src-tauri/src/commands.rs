@@ -786,6 +786,19 @@ pub async fn spawn_session(
         }
         let mut settings = collab_settings.unwrap_or_default();
         settings.enabled = true;
+        if settings
+            .session_permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            settings.session_permission_mode = permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         if let Some(paths) = collab_provider_paths {
             for (k, v) in paths {
                 if !v.trim().is_empty() {

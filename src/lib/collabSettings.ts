@@ -1,6 +1,11 @@
+import type { AppSettings } from "@/lib/settings"
 import { emitSettingsBus } from "@/lib/settingsBus"
 
 const KEY = "claudinal.collaboration.settings"
+
+export const CURRENT_COLLAB_SETTINGS_VERSION = 2
+
+export type SessionPermissionMode = AppSettings["defaultPermissionMode"]
 
 export type BuiltInCollabProviderId =
   | "antigravity"
@@ -19,7 +24,22 @@ export type CollabProviderId = BuiltInCollabProviderId | (string & {})
 
 export type CollabWorkspaceMode = "inherit" | "worktree"
 
-export type CollabPermissionPolicy = "ask_user" | "auto_allow" | "read_only"
+export type CollabPermissionPolicy =
+  | "follow_session"
+  | "ask_user"
+  | "auto_allow"
+  | "read_only"
+
+export type ResolvedCollabPermissionPolicy =
+  | "ask_user"
+  | "auto_allow"
+  | "read_only"
+
+export interface EffectiveCollabPolicy {
+  writeAllowed: boolean
+  permissionPolicy: ResolvedCollabPermissionPolicy
+  fullAccess: boolean
+}
 
 export interface CustomAcpProviderConfig {
   id: string
@@ -32,6 +52,7 @@ export interface CustomAcpProviderConfig {
 }
 
 export interface CollabSettings {
+  settingsVersion?: number
   enabled: boolean
   defaultProvider: CollabProviderId
   enabledProviders: Record<BuiltInCollabProviderId, boolean>
@@ -59,6 +80,7 @@ export interface CollabRuntimeSettings {
   defaultAllowedPaths: string[]
   defaultWorkspaceMode: CollabWorkspaceMode
   defaultPermissionPolicy: CollabPermissionPolicy
+  sessionPermissionMode?: SessionPermissionMode | null
   maxWorkers: number
   maxChallengeRounds: number
 }
@@ -142,11 +164,22 @@ export const ACP_PROVIDER_PRESETS: readonly AcpProviderPreset[] = [
     env: {},
     responsibilityScope:
       "仅在配置 GEMINI_API_KEY 或 Vertex AI 时负责长上下文分析与评审，默认只读。",
-    note: "Gemini CLI 个人 Google OAuth 已弃用，仅支持 API Key / Vertex AI；日常推荐使用内置 Antigravity (ACP)。"
+    note: "Gemini CLI 个人 Google OAuth 已弃用，仅支持 API Key / Vertex AI；日常推荐使用内置的 Antigravity。"
   }
 ] as const
 
+const LEGACY_DEFAULT_RESPONSIBILITY_SCOPES = new Set([
+  "只读分析，给出建议，不修改文件。",
+  "只读分析、给出建议，不修改文件。"
+])
+
+const LEGACY_ANTIGRAVITY_RESPONSIBILITY_SCOPES = new Set([
+  "负责架构设计、长上下文阅读、深度代码评审与跨 Agent 技术讨论，默认优先只读。",
+  "架构设计、通读大段代码、深度代码评审，默认只读。"
+])
+
 export const DEFAULT_COLLAB_SETTINGS: CollabSettings = {
+  settingsVersion: CURRENT_COLLAB_SETTINGS_VERSION,
   enabled: false,
   defaultProvider: "antigravity",
   enabledProviders: {
@@ -162,23 +195,81 @@ export const DEFAULT_COLLAB_SETTINGS: CollabSettings = {
     opencode: ""
   },
   providerResponsibilityScopes: {
-    antigravity:
-      "负责架构设计、长上下文阅读、深度代码评审与跨 Agent 技术讨论，默认优先只读。",
-    codex:
-      "负责代码实现和重构，遵循允许路径边界并配合验证命令检查改动。",
-    claude:
-      "承担蜂群协调、任务拆解、小范围修改及整合各 Agent 的结论与验证结果。",
-    opencode:
-      "用已配置的 LLM provider 做替代实现、交叉验证或快速排查，写入限定于允许路径。"
+    antigravity: "前端界面、架构设计、长上下文阅读与深度评审。",
+    codex: "后端逻辑、复杂代码实现、重构与自动化测试。",
+    claude: "任务拆解、接口对齐、分工统筹与独立代码审核。",
+    opencode: "使用其他模型做替代实现或交叉验证。"
   },
   customAcpProviders: [],
-  allowWrites: false,
-  defaultResponsibilityScope: "只读分析，给出建议，不修改文件。",
+  allowWrites: true,
+  defaultResponsibilityScope:
+    "按分配边界完成实现、分析或审核任务，不越界改动无关文件。",
   defaultAllowedPaths: [],
   defaultWorkspaceMode: "inherit",
-  defaultPermissionPolicy: "ask_user",
+  defaultPermissionPolicy: "follow_session",
   maxWorkers: 4,
   maxChallengeRounds: 3
+}
+
+export function resolveEffectiveCollabPolicy(
+  settings: Pick<CollabSettings, "allowWrites" | "defaultPermissionPolicy">,
+  sessionPermissionMode?: SessionPermissionMode | null
+): EffectiveCollabPolicy {
+  const isFullAccessSession =
+    sessionPermissionMode === "bypassPermissions" ||
+    sessionPermissionMode === "fullAccess"
+
+  switch (settings.defaultPermissionPolicy) {
+    case "follow_session":
+      if (isFullAccessSession) {
+        return {
+          writeAllowed: true,
+          permissionPolicy: "auto_allow",
+          fullAccess: true
+        }
+      }
+      if (sessionPermissionMode === "acceptEdits") {
+        return {
+          writeAllowed: true,
+          permissionPolicy: "auto_allow",
+          fullAccess: false
+        }
+      }
+      if (sessionPermissionMode === "plan") {
+        return {
+          writeAllowed: false,
+          permissionPolicy: "read_only",
+          fullAccess: false
+        }
+      }
+      return {
+        writeAllowed: true,
+        permissionPolicy: "ask_user",
+        fullAccess: false
+      }
+
+    case "read_only":
+      return {
+        writeAllowed: false,
+        permissionPolicy: "read_only",
+        fullAccess: false
+      }
+
+    case "auto_allow":
+      return {
+        writeAllowed: settings.allowWrites,
+        permissionPolicy: settings.allowWrites ? "auto_allow" : "read_only",
+        fullAccess: isFullAccessSession && settings.allowWrites
+      }
+
+    case "ask_user":
+    default:
+      return {
+        writeAllowed: settings.allowWrites,
+        permissionPolicy: settings.allowWrites ? "ask_user" : "read_only",
+        fullAccess: false
+      }
+  }
 }
 
 export function isBuiltInCollabProviderId(
@@ -278,7 +369,8 @@ export function isProviderEnabled(
 }
 
 export function toCollabRuntimeSettings(
-  cfg: CollabSettings
+  cfg: CollabSettings,
+  sessionPermissionMode?: SessionPermissionMode | null
 ): CollabRuntimeSettings {
   const normalized = normalizeCollabSettings(cfg)
   const providerResponsibilityScopes: Record<string, string> = {}
@@ -328,6 +420,7 @@ export function toCollabRuntimeSettings(
     defaultAllowedPaths: [...normalized.defaultAllowedPaths],
     defaultWorkspaceMode: normalized.defaultWorkspaceMode,
     defaultPermissionPolicy: normalized.defaultPermissionPolicy,
+    sessionPermissionMode: sessionPermissionMode ?? null,
     maxWorkers: normalized.maxWorkers,
     maxChallengeRounds: normalized.maxChallengeRounds
   }
@@ -429,7 +522,54 @@ function normalizeCollabSettings(
         .filter(Boolean)
     : defaults.defaultAllowedPaths
 
+  let allowWrites =
+    typeof source.allowWrites === "boolean"
+      ? source.allowWrites
+      : defaults.allowWrites
+  let defaultResponsibilityScope =
+    typeof source.defaultResponsibilityScope === "string"
+      ? source.defaultResponsibilityScope
+      : defaults.defaultResponsibilityScope
+  let defaultPermissionPolicy = normalizePermissionPolicy(
+    source.defaultPermissionPolicy
+  )
+
+  const parsedVersion =
+    typeof source.settingsVersion === "number" &&
+    Number.isFinite(source.settingsVersion)
+      ? source.settingsVersion
+      : 0
+
+  if (parsedVersion < CURRENT_COLLAB_SETTINGS_VERSION) {
+    const matchesLegacyRestrictiveDefaults =
+      source.allowWrites === false &&
+      (source.defaultPermissionPolicy === "ask_user" ||
+        source.defaultPermissionPolicy === undefined) &&
+      defaultAllowedPaths.length === 0
+
+    if (matchesLegacyRestrictiveDefaults) {
+      defaultPermissionPolicy = "follow_session"
+      allowWrites = true
+      if (
+        LEGACY_DEFAULT_RESPONSIBILITY_SCOPES.has(
+          defaultResponsibilityScope.trim()
+        )
+      ) {
+        defaultResponsibilityScope = defaults.defaultResponsibilityScope
+      }
+      if (
+        LEGACY_ANTIGRAVITY_RESPONSIBILITY_SCOPES.has(
+          providerResponsibilityScopes.antigravity.trim()
+        )
+      ) {
+        providerResponsibilityScopes.antigravity =
+          defaults.providerResponsibilityScopes.antigravity
+      }
+    }
+  }
+
   return {
+    settingsVersion: CURRENT_COLLAB_SETTINGS_VERSION,
     enabled:
       typeof source.enabled === "boolean" ? source.enabled : defaults.enabled,
     defaultProvider: normalizeDefaultProvider(
@@ -442,19 +582,11 @@ function normalizeCollabSettings(
     providerPaths,
     providerResponsibilityScopes,
     customAcpProviders,
-    allowWrites:
-      typeof source.allowWrites === "boolean"
-        ? source.allowWrites
-        : defaults.allowWrites,
-    defaultResponsibilityScope:
-      typeof source.defaultResponsibilityScope === "string"
-        ? source.defaultResponsibilityScope
-        : defaults.defaultResponsibilityScope,
+    allowWrites,
+    defaultResponsibilityScope,
     defaultAllowedPaths,
     defaultWorkspaceMode: normalizeWorkspaceMode(source.defaultWorkspaceMode),
-    defaultPermissionPolicy: normalizePermissionPolicy(
-      source.defaultPermissionPolicy
-    ),
+    defaultPermissionPolicy,
     maxWorkers: clampMaxWorkers(source.maxWorkers),
     maxChallengeRounds: clampMaxChallengeRounds(source.maxChallengeRounds)
   }
@@ -530,7 +662,12 @@ function normalizeWorkspaceMode(value: unknown): CollabWorkspaceMode {
 }
 
 function normalizePermissionPolicy(value: unknown): CollabPermissionPolicy {
-  if (value === "ask_user" || value === "auto_allow" || value === "read_only") {
+  if (
+    value === "follow_session" ||
+    value === "ask_user" ||
+    value === "auto_allow" ||
+    value === "read_only"
+  ) {
     return value
   }
   return DEFAULT_COLLAB_SETTINGS.defaultPermissionPolicy
