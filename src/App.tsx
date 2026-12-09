@@ -530,9 +530,8 @@ function buildCollaborationPrompt(
   const effective = resolveEffectiveCollabPolicy(cfg, permissionMode)
   const workspaceLabel =
     cfg.defaultWorkspaceMode === "worktree"
-      ? "worktree（独立 Git Worktree 隔离）"
-      : "inherit（共享目录；目录不重叠优先并行，可能重叠再用 worktree）"
-  const verifyTool = permissionMode === "fullAccess" || permissionMode === "bypassPermissions" ? "swarm_verify" : "主会话的命令工具"
+      ? "独立 Git Worktree（验收后合入当前分支）"
+      : "共享目录（目录不重叠时并行，可能重叠再改用 worktree）"
   const permissionLine = effective.fullAccess
     ? "当前会话为全部权限：可直接委派写代码任务（writeAllowed=true），助手自动继承完整修改权限，勿把编码任务限制为只读。"
     : ["auto_allow", "accept_edits"].includes(effective.permissionPolicy)
@@ -540,14 +539,12 @@ function buildCollaborationPrompt(
       : effective.writeAllowed
         ? "当前会话允许修改代码（敏感操作将询问用户）：编码任务可设 writeAllowed=true，并写清 allowedPaths。"
         : "当前为只读模式（writeAllowed=false）：所有助手仅做阅读、分析与方案评审。"
-  // 包装尽量短，避免污染 AI title 和侧栏会话标题；详细职责放在 swarm_status 工具返回里，
-  // Claude 自己第一次调用 swarm_status 时获取。
+  // 包装尽量短，避免污染 AI title 和侧栏会话标题；完整流程（派发→静默等待→独立验收→打回→合并）
+  // 由 swarm_status 的 workflowHint 返回，这里只保留判断与配置，避免两处说法不一致。
   const header = [
-    `${COLLAB_PREFIX_TAG} 你是统筹者与独立审核者（Router–Worker + Review Gate），请使用已加载的 claudinal_collab MCP 工具组织多 Agent 协同完成本任务。`,
-    `分工与并行：先调用 swarm_status 查看可用助手与权限，再 swarm_create 创建蜂群；按前后端/模块规划拆分任务，明确各助手文件边界与共享接口契约（禁止多助手修改同一文件），并行 swarm_add_worker 派发助手（如 Antigravity / Codex / Claude / OpenCode / 自定义 ACP；目录不重叠优先共享目录并行，可能重叠再用 worktree）。`,
-    `静默等待与独立验收：派发后调用 swarm_wait(swarmId, waitForIdle=true) 静默等待全部助手收尾，避免过程打扰；助手完成后务必独立审核实际改动（核查 changedFiles / git diff）并调用${verifyTool}验证，发现问题用 swarm_send(challenge=true) 带具体文件路径与行号打回返工（最多 ${cfg.maxChallengeRounds} 轮），验收通过后再汇总交付。`,
-    `权限策略：${permissionLine}`,
-    `配置：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；工作区 ${workspaceLabel}；最大并发 ${cfg.maxWorkers}。`
+    `${COLLAB_PREFIX_TAG} 你是统筹者与独立审核者，可用 claudinal_collab MCP 工具组织多 Agent 协同。纯分析、小改动或单一模块的任务请直接处理，不必建蜂群；能拆成多个文件边界互不重叠的模块时，先调用 swarm_status 获取可用助手与完整协同流程，再按流程派发、验收。`,
+    `权限：${permissionLine}`,
+    `配置：已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}（默认 ${cfg.defaultProvider}）；工作区 ${workspaceLabel}；最大并发 ${cfg.maxWorkers}；最多打回 ${cfg.maxChallengeRounds} 轮。`
   ].join("\n")
   return `${header}${COLLAB_PROMPT_SEPARATOR}${text}`
 }

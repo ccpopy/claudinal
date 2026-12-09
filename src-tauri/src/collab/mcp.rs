@@ -441,6 +441,23 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
                 }
             },
             {
+                "name": "swarm_merge",
+                "description": "With full access, merge a reviewed worker branch into this project's current branch. Pending worker edits are committed first. Conflicts are rolled back and sent to the worker by default. cleanup=true closes the worker and removes its clean worktree.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "swarmId": { "type": "string" },
+                        "workerName": { "type": "string" },
+                        "strategy": { "type": "string", "enum": ["merge", "squash"] },
+                        "message": { "type": "string", "description": "Commit message; defaults to a conventional chore(swarm) message." },
+                        "cleanup": { "type": "boolean" },
+                        "challengeOnConflict": { "type": "boolean" }
+                    },
+                    "required": ["swarmId", "workerName"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "swarm_verify",
                 "description": "Run a supervised shell verification under full access and post its [RESULT]. With a restricted grant, use the main session's normal command tool.",
                 "inputSchema": {
@@ -636,6 +653,7 @@ mod tests {
                 "swarm_board_read",
                 "swarm_wait",
                 "swarm_control_worker",
+                "swarm_merge",
                 "swarm_verify",
             ]
         );
@@ -725,7 +743,7 @@ mod tests {
         );
 
         let list_resp = responses.iter().find(|r| r["id"] == 2).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
 
         let create_resp = responses.iter().find(|r| r["id"] == 3).unwrap();
         assert!(create_resp["result"].get("isError").is_none());

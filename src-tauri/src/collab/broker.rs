@@ -51,7 +51,8 @@ use crate::collab::types::{
     SwarmSession, SwarmWorker, WorkerConfigOption, WorkerUsage,
 };
 use crate::collab::worktree::{
-    create_worker_worktree_in, remove_worker_worktree_in, WorkerWorktree,
+    create_worker_worktree_in, merge_worker_worktree, remove_worker_worktree_in, WorkerWorktree,
+    WorktreeRemoval,
 };
 use crate::error::{Error, Result};
 use crate::proc::ProcessTree;
@@ -144,6 +145,24 @@ pub struct CollabPostBoardRequest {
     pub reply_to_seq: Option<u64>,
     #[serde(default)]
     pub wake_mentions: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabMergeWorkerRequest {
+    pub swarm_id: String,
+    pub worker_name: String,
+    /// `merge` (default, --no-ff) or `squash`.
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Close the worker and remove its worktree after a successful merge.
+    #[serde(default)]
+    pub cleanup: Option<bool>,
+    /// On conflict, send the worker a challenge to resolve it (default true).
+    #[serde(default)]
+    pub challenge_on_conflict: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +369,8 @@ struct BrokerInner {
     pending_permissions: DashMap<String, (String, String)>,
     board_notify: broadcast::Sender<BoardWakeEvent>,
     event_notify: broadcast::Sender<CollabEvent>,
+    /// Serializes worktree merges into the shared main checkout.
+    merge_lock: AsyncMutex<()>,
 }
 
 /// Managed in-app Swarm Host Broker (cheap to clone via `Arc`).
@@ -390,6 +411,7 @@ impl CollabBroker {
                 pending_permissions: DashMap::new(),
                 board_notify,
                 event_notify,
+                merge_lock: AsyncMutex::new(()),
             }),
         }
     }
@@ -1016,6 +1038,10 @@ impl CollabBroker {
                 };
                 Ok(summarize_swarm(&swarm))
             }
+            "swarm_merge" => {
+                let req: CollabMergeWorkerRequest = serde_json::from_value(arguments)?;
+                self.merge_worker(req, scope).await
+            }
             "swarm_verify" => {
                 if !scope.settings.session_has_full_access() {
                     return Err(Error::Other(
@@ -1290,7 +1316,13 @@ impl CollabBroker {
                 return reason;
             };
             let removed = self.worktrees_dir().and_then(|root| {
-                remove_worker_worktree_in(&root, &wt.repo_root, &wt.path, Some(&wt.branch), false)
+                remove_worker_worktree_in(
+                    &root,
+                    &wt.repo_root,
+                    &wt.path,
+                    Some(&wt.branch),
+                    WorktreeRemoval::Merged,
+                )
             });
             match removed {
                 Ok(true) => reason,
@@ -1919,6 +1951,23 @@ impl CollabBroker {
         worker_name: &str,
         cleanup_worktree: bool,
     ) -> Result<SwarmSession> {
+        let _guard = self.inner.merge_lock.lock().await;
+        self.close_worker_with(
+            swarm_id,
+            worker_name,
+            cleanup_worktree,
+            WorktreeRemoval::Merged,
+        )
+        .await
+    }
+
+    async fn close_worker_with(
+        &self,
+        swarm_id: &str,
+        worker_name: &str,
+        cleanup_worktree: bool,
+        removal: WorktreeRemoval,
+    ) -> Result<SwarmSession> {
         let worker_name = normalize_worker_name(worker_name)?;
         let key = (swarm_id.to_string(), worker_name.clone());
 
@@ -1963,7 +2012,7 @@ impl CollabBroker {
                     Path::new(&repo_cwd),
                     Path::new(&worker_cwd),
                     worktree_branch.as_deref(),
-                    false,
+                    removal,
                 )
             })
             .await
@@ -2216,6 +2265,200 @@ impl CollabBroker {
         Ok(snapshot)
     }
 
+    /// Fold a finished worktree worker's branch back into the main checkout.
+    async fn merge_worker(
+        &self,
+        req: CollabMergeWorkerRequest,
+        scope: &TokenScope,
+    ) -> Result<Value> {
+        if !scope.settings.resolve_effective_policy().full_access {
+            return Err(Error::Other(
+                "swarm_merge 需要全部权限；当前会话请通过常规命令审批合并".into(),
+            ));
+        }
+        let settings = Some(scope.settings.clone());
+        let worker_name = normalize_worker_name(&req.worker_name)?;
+        let squash = match req
+            .strategy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None | Some("merge") => false,
+            Some("squash") => true,
+            Some(other) => {
+                return Err(Error::Other(format!(
+                    "invalid strategy '{other}'; expected merge or squash"
+                )))
+            }
+        };
+        let _merge_guard = self.inner.merge_lock.lock().await;
+        let swarm_arc = self.get_or_load_swarm(&req.swarm_id).await?;
+        let (outcome, worker_closed) = {
+            let mut guard = swarm_arc.lock().await;
+            if scope.cwd.as_deref().map(normalize_cwd_for_match)
+                != Some(normalize_cwd_for_match(&guard.cwd))
+            {
+                return Err(Error::Other("只能合并当前项目的助手工作树".into()));
+            }
+            let repo = guard.cwd.clone();
+            let worker = guard
+                .workers
+                .iter_mut()
+                .find(|w| w.name == worker_name)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "worker '{worker_name}' not found in swarm {}",
+                        req.swarm_id
+                    ))
+                })?;
+            if worker.workspace_mode != "worktree" {
+                return Err(Error::Other(format!(
+                    "@{worker_name} 使用共享目录，改动已在主工作区中，无需合并"
+                )));
+            }
+            if !matches!(worker.status.as_str(), "idle" | "closed") {
+                return Err(Error::Other(format!(
+                    "@{worker_name} 当前状态为 {}。请等待任务完成，或关闭助手并保留工作树后再合并",
+                    worker.status
+                )));
+            }
+            let branch = worker.worktree_branch.clone().ok_or_else(|| {
+                Error::Other(format!(
+                    "@{worker_name} 的工作树分支已清理，没有可合并的内容"
+                ))
+            })?;
+            let message = req
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("chore(swarm): 合并 @{worker_name} 的改动"));
+
+            let wt = worker.cwd.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                merge_worker_worktree(Path::new(&repo), Path::new(&wt), &branch, squash, &message)
+            })
+            .await
+            .map_err(|error| Error::Other(error.to_string()))??;
+            // A queued send or board wake rechecks this status under the same lock.
+            if outcome.status != "conflict" && req.cleanup.unwrap_or(false) {
+                worker.status = "closed".into();
+            }
+            (outcome, worker.status == "closed")
+        };
+
+        let mut cleaned = false;
+        let mut cleanup_error = None;
+        if let Some(landed) = outcome
+            .commit
+            .as_ref()
+            .filter(|_| req.cleanup.unwrap_or(false))
+        {
+            let removal = if squash {
+                WorktreeRemoval::Squashed {
+                    tip: outcome.worker_commit.clone(),
+                    landed: landed.clone(),
+                }
+            } else {
+                WorktreeRemoval::Merged
+            };
+            match self
+                .close_worker_with(&req.swarm_id, &worker_name, true, removal)
+                .await
+            {
+                Ok(snap) => {
+                    cleaned = snap
+                        .workers
+                        .iter()
+                        .find(|w| w.name == worker_name)
+                        .is_some_and(|w| w.worktree_branch.is_none());
+                }
+                Err(err) => cleanup_error = Some(err.to_string()),
+            }
+        }
+
+        let board_text = match outcome.status.as_str() {
+            "merged" => format!(
+                "[RESULT] 已将 @{worker_name} 的改动合并到 `{}`（{}，{} 个文件）",
+                outcome.base_branch,
+                outcome
+                    .commit
+                    .as_deref()
+                    .map(|c| &c[..c.len().min(8)])
+                    .unwrap_or("-"),
+                outcome.files.len()
+            ),
+            "conflict" => format!(
+                "[STATUS] 合并 @{worker_name} 到 `{}` 时冲突，已撤销本次合并：{}",
+                outcome.base_branch,
+                outcome.conflicted_files.join("、")
+            ),
+            _ => format!("[STATUS] @{worker_name} 没有需要合并的新改动"),
+        };
+        let board_error = self
+            .post_board(
+                CollabPostBoardRequest {
+                    swarm_id: req.swarm_id.clone(),
+                    author: Some("coordinator".into()),
+                    text: board_text,
+                    reply_to_seq: None,
+                    wake_mentions: Some(false),
+                },
+                settings.clone(),
+            )
+            .await
+            .err()
+            .map(|err| err.to_string());
+
+        let mut challenge_sent = false;
+        let mut challenge_error = None;
+        if outcome.status == "conflict" && req.challenge_on_conflict.unwrap_or(true) {
+            if worker_closed {
+                challenge_error = Some("助手已关闭，需由统筹者手动解决冲突".to_string());
+            } else {
+                let files = outcome
+                    .conflicted_files
+                    .iter()
+                    .map(|f| format!("- {f}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = format!(
+                    "[CHALLENGE] 你的分支 `{branch}` 合并到 `{base}` 时以下文件冲突：\n{files}\n请在你的工作树中合入目标分支，只在你负责的范围内解决冲突并提交，完成后回复 [DONE]。",
+                    branch = outcome.worker_branch,
+                    base = outcome.base_branch
+                );
+                match self
+                    .send_to_worker(
+                        CollabSendWorkerRequest {
+                            swarm_id: req.swarm_id.clone(),
+                            worker_name: worker_name.clone(),
+                            message: text,
+                            challenge: Some(true),
+                        },
+                        settings.clone(),
+                    )
+                    .await
+                {
+                    Ok(_) => challenge_sent = true,
+                    Err(err) => challenge_error = Some(err.to_string()),
+                }
+            }
+        }
+
+        let swarm = self.read_swarm(&req.swarm_id).await?;
+        Ok(json!({
+            "merge": outcome,
+            "boardError": board_error,
+            "challengeSent": challenge_sent,
+            "challengeError": challenge_error,
+            "cleaned": cleaned,
+            "cleanupError": cleanup_error,
+            "swarm": summarize_swarm(&swarm),
+        }))
+    }
+
     pub async fn verify_swarm(&self, req: CollabVerifySwarmRequest) -> Result<SwarmSession> {
         let command = req.command.trim().to_string();
         if command.is_empty() {
@@ -2335,6 +2578,7 @@ impl CollabBroker {
         swarm_id: &str,
         discard_worktrees: bool,
     ) -> Result<Option<Vec<String>>> {
+        let _guard = self.inner.merge_lock.lock().await;
         let existing = match self.get_or_load_swarm(swarm_id).await {
             Ok(arc) => {
                 let guard = arc.lock().await;
@@ -2378,7 +2622,11 @@ impl CollabBroker {
                         &repo,
                         &path,
                         branch.as_deref(),
-                        discard_worktrees,
+                        if discard_worktrees {
+                            WorktreeRemoval::Discard
+                        } else {
+                            WorktreeRemoval::Merged
+                        },
                     )
                 })
                 .await
@@ -4466,6 +4714,11 @@ fn build_workflow_hint(settings: &CollabRuntimeSettings) -> String {
     } else {
         "the main session's permission-aware command tool"
     };
+    let merge = if effective.full_access {
+        "swarm_merge(cleanup=true)"
+    } else {
+        "the main session's permission-aware command tool"
+    };
     let perm_summary = if effective.full_access {
         "Full-access session: coding workers inherit writeAllowed=true & auto_allow (full CLI/ACP access) by default."
     } else if effective.permission_policy == "accept_edits" {
@@ -4478,7 +4731,7 @@ fn build_workflow_hint(settings: &CollabRuntimeSettings) -> String {
         "Read-only / plan mode: workers default to writeAllowed=false & read_only for analysis and review only."
     };
     format!(
-        "{perm_summary} Router-Worker loop: split disjoint file scopes -> dispatch parallel workers via swarm_add_worker -> wait quietly with swarm_wait(waitForIdle=true) -> independently review diffs & verify with {verify} -> challenge defects via swarm_send(challenge=true, max {} rounds) -> deliver.",
+        "{perm_summary} Router-Worker loop: split disjoint file scopes -> dispatch via swarm_add_worker -> swarm_wait(waitForIdle=true) -> independently review diffs & verify with {verify} -> challenge defects via swarm_send(challenge=true, max {} rounds) -> merge accepted worktree changes with {merge} -> re-verify in the target checkout. Shared-workspace workers need no merge.",
         settings.max_challenge_rounds
     )
 }
@@ -5926,7 +6179,9 @@ mod tests {
         let error = broker.add_worker(request.clone(), None).await.unwrap_err();
         assert!(error.to_string().contains("outside workspace"));
         request.allowed_paths = Some(vec![".".into()]);
-        broker.add_worker(request, None).await.unwrap();
+        broker.add_worker(request.clone(), None).await.unwrap();
+        let mut cascade_worker = request;
+        cascade_worker.name = "cascade".into();
 
         let state = wait_worker_status(&broker, &swarm.id, "wt-coder", &["idle"]).await;
         let worker = state.workers.iter().find(|w| w.name == "wt-coder").unwrap();
@@ -5940,13 +6195,68 @@ mod tests {
         assert!(wt_path.is_dir());
         assert_ne!(wt_path, repo);
 
+        let mut caller = TokenScope {
+            role: "coordinator".into(),
+            swarm_id: None,
+            worker_name: None,
+            cwd: Some(repo.display().to_string()),
+            runtime_session_id: None,
+            settings: mock_acp_settings("mock-acp", "normal"),
+        };
+        let request = json!({"swarmId": swarm.id, "workerName": "wt-coder", "strategy": "squash"});
+        std::fs::write(wt_path.join("merge.txt"), "accepted work").unwrap();
+        for mode in ["plan", "acceptEdits", "default"] {
+            caller.settings.session_permission_mode = Some(mode.into());
+            assert!(broker
+                .execute_broker_action(&caller, "swarm_merge", request.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("全部权限"));
+        }
+        caller.settings.session_permission_mode = Some("fullAccess".into());
+        caller.cwd = Some(tmp.0.display().to_string());
+        assert!(broker
+            .execute_broker_action(&caller, "swarm_merge", request.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("当前项目"));
+        assert!(!repo.join("merge.txt").exists());
+        caller.cwd = Some(repo.display().to_string());
+        let mut request = request;
+        request["cleanup"] = json!(true);
+        let merged = broker
+            .execute_broker_action(&caller, "swarm_merge", request)
+            .await
+            .unwrap();
+        assert_eq!(merged["merge"]["status"], "merged");
+        assert_eq!(merged["cleaned"], true);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("merge.txt")).unwrap(),
+            "accepted work"
+        );
+        assert!(!wt_path.exists());
+
+        broker.add_worker(cascade_worker, None).await.unwrap();
+        let state = wait_worker_status(&broker, &swarm.id, "cascade", &["idle"]).await;
+        let cascade_path = PathBuf::from(
+            &state
+                .workers
+                .iter()
+                .find(|w| w.name == "cascade")
+                .unwrap()
+                .cwd,
+        );
+        assert!(cascade_path.is_dir());
+
         // Session deletion cascades to swarm deletion AND cleans up the worktree directory!
         let deleted = broker
             .delete_swarms_for_session(&repo.display().to_string(), "claude-sess-cascade")
             .await
             .unwrap();
         assert_eq!(deleted, 1);
-        assert!(!wt_path.exists());
+        assert!(!cascade_path.exists());
         assert!(broker.list_swarms(None).await.unwrap().is_empty());
 
         broker.shutdown().await;
