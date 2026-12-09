@@ -31,6 +31,7 @@ export type CollabPermissionPolicy =
   | "read_only"
 
 export type ResolvedCollabPermissionPolicy =
+  | "accept_edits"
   | "ask_user"
   | "auto_allow"
   | "read_only"
@@ -215,60 +216,24 @@ export function resolveEffectiveCollabPolicy(
   settings: Pick<CollabSettings, "allowWrites" | "defaultPermissionPolicy">,
   sessionPermissionMode?: SessionPermissionMode | null
 ): EffectiveCollabPolicy {
-  const isFullAccessSession =
-    sessionPermissionMode === "bypassPermissions" ||
-    sessionPermissionMode === "fullAccess"
-
-  switch (settings.defaultPermissionPolicy) {
-    case "follow_session":
-      if (isFullAccessSession) {
-        return {
-          writeAllowed: true,
-          permissionPolicy: "auto_allow",
-          fullAccess: true
-        }
-      }
-      if (sessionPermissionMode === "acceptEdits") {
-        return {
-          writeAllowed: true,
-          permissionPolicy: "auto_allow",
-          fullAccess: false
-        }
-      }
-      if (sessionPermissionMode === "plan") {
-        return {
-          writeAllowed: false,
-          permissionPolicy: "read_only",
-          fullAccess: false
-        }
-      }
-      return {
-        writeAllowed: true,
-        permissionPolicy: "ask_user",
-        fullAccess: false
-      }
-
-    case "read_only":
-      return {
-        writeAllowed: false,
-        permissionPolicy: "read_only",
-        fullAccess: false
-      }
-
-    case "auto_allow":
-      return {
-        writeAllowed: settings.allowWrites,
-        permissionPolicy: settings.allowWrites ? "auto_allow" : "read_only",
-        fullAccess: isFullAccessSession && settings.allowWrites
-      }
-
-    case "ask_user":
-    default:
-      return {
-        writeAllowed: settings.allowWrites,
-        permissionPolicy: settings.allowWrites ? "ask_user" : "read_only",
-        fullAccess: false
-      }
+  const fullSession =
+    sessionPermissionMode === "bypassPermissions" || sessionPermissionMode === "fullAccess"
+  const policy = settings.defaultPermissionPolicy
+  let permissionPolicy: ResolvedCollabPermissionPolicy
+  if (sessionPermissionMode === "plan" || policy === "read_only" ||
+      (policy !== "follow_session" && !settings.allowWrites)) {
+    permissionPolicy = "read_only"
+  } else if (policy !== "follow_session") {
+    permissionPolicy = policy
+  } else if (fullSession) {
+    permissionPolicy = "auto_allow"
+  } else {
+    permissionPolicy = sessionPermissionMode === "acceptEdits" ? "accept_edits" : "ask_user"
+  }
+  return {
+    writeAllowed: permissionPolicy !== "read_only",
+    permissionPolicy,
+    fullAccess: fullSession && permissionPolicy === "auto_allow"
   }
 }
 
@@ -545,18 +510,14 @@ function normalizeCollabSettings(
       source.allowWrites === false &&
       (source.defaultPermissionPolicy === "ask_user" ||
         source.defaultPermissionPolicy === undefined) &&
-      defaultAllowedPaths.length === 0
+      defaultAllowedPaths.length === 0 &&
+      (source.defaultResponsibilityScope === undefined ||
+        LEGACY_DEFAULT_RESPONSIBILITY_SCOPES.has(defaultResponsibilityScope.trim()))
 
     if (matchesLegacyRestrictiveDefaults) {
       defaultPermissionPolicy = "follow_session"
       allowWrites = true
-      if (
-        LEGACY_DEFAULT_RESPONSIBILITY_SCOPES.has(
-          defaultResponsibilityScope.trim()
-        )
-      ) {
-        defaultResponsibilityScope = defaults.defaultResponsibilityScope
-      }
+      defaultResponsibilityScope = defaults.defaultResponsibilityScope
       if (
         LEGACY_ANTIGRAVITY_RESPONSIBILITY_SCOPES.has(
           providerResponsibilityScopes.antigravity.trim()

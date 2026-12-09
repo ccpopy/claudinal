@@ -786,19 +786,7 @@ pub async fn spawn_session(
         }
         let mut settings = collab_settings.unwrap_or_default();
         settings.enabled = true;
-        if settings
-            .session_permission_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            settings.session_permission_mode = permission_mode
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
+        settings.session_permission_mode = permission_mode.clone();
         if let Some(paths) = collab_provider_paths {
             for (k, v) in paths {
                 if !v.trim().is_empty() {
@@ -6572,16 +6560,18 @@ pub async fn collab_add_worker(
 pub async fn collab_send_worker(
     broker: State<'_, crate::collab::CollabBroker>,
     req: crate::collab::CollabSendWorkerRequest,
+    settings: Option<crate::collab::CollabRuntimeSettings>,
 ) -> Result<crate::collab::SwarmSession> {
-    broker.send_to_worker(req).await
+    broker.send_to_worker(req, settings).await
 }
 
 #[tauri::command]
 pub async fn collab_post_board(
     broker: State<'_, crate::collab::CollabBroker>,
     req: crate::collab::CollabPostBoardRequest,
+    settings: Option<crate::collab::CollabRuntimeSettings>,
 ) -> Result<crate::collab::BoardMessage> {
-    broker.post_board(req).await
+    broker.post_board(req, settings).await
 }
 
 #[tauri::command]
@@ -6612,9 +6602,10 @@ pub async fn collab_set_worker_config(
     worker_name: String,
     config_id: String,
     value: String,
+    settings: Option<crate::collab::CollabRuntimeSettings>,
 ) -> Result<crate::collab::SwarmSession> {
     broker
-        .set_worker_config(&swarm_id, &worker_name, &config_id, &value)
+        .set_worker_config(&swarm_id, &worker_name, &config_id, &value, settings)
         .await
 }
 

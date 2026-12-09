@@ -64,7 +64,7 @@ pub struct CustomAcpProviderConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveCollabPolicy {
     pub write_allowed: bool,
-    pub permission_policy: String, // "ask_user" | "auto_allow" | "read_only"
+    pub permission_policy: String, // "ask_user" | "accept_edits" | "auto_allow" | "read_only"
     pub full_access: bool,
 }
 
@@ -103,6 +103,13 @@ pub struct CollabRuntimeSettings {
 }
 
 impl CollabRuntimeSettings {
+    pub fn session_has_full_access(&self) -> bool {
+        matches!(
+            self.session_permission_mode.as_deref().map(str::trim),
+            Some("fullAccess" | "bypassPermissions")
+        )
+    }
+
     pub fn resolve_effective_policy(&self) -> EffectiveCollabPolicy {
         let session_mode = self
             .session_permission_mode
@@ -110,53 +117,23 @@ impl CollabRuntimeSettings {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        match self.default_permission_policy.trim() {
-            "" | "follow_session" => match session_mode.unwrap_or("default") {
-                "bypassPermissions" | "fullAccess" => EffectiveCollabPolicy {
-                    write_allowed: true,
-                    permission_policy: "auto_allow".to_string(),
-                    full_access: true,
-                },
-                "acceptEdits" => EffectiveCollabPolicy {
-                    write_allowed: true,
-                    permission_policy: "auto_allow".to_string(),
-                    full_access: false,
-                },
-                "plan" => EffectiveCollabPolicy {
-                    write_allowed: false,
-                    permission_policy: "read_only".to_string(),
-                    full_access: false,
-                },
-                _ => EffectiveCollabPolicy {
-                    write_allowed: true,
-                    permission_policy: "ask_user".to_string(),
-                    full_access: false,
-                },
+        let full_session = self.session_has_full_access();
+        let permission_policy = match self.default_permission_policy.trim() {
+            _ if session_mode == Some("plan") => "read_only",
+            "" | "follow_session" => match session_mode {
+                _ if full_session => "auto_allow",
+                Some("acceptEdits") => "accept_edits",
+                _ => "ask_user",
             },
-            "read_only" => EffectiveCollabPolicy {
-                write_allowed: false,
-                permission_policy: "read_only".to_string(),
-                full_access: false,
-            },
-            "auto_allow" => EffectiveCollabPolicy {
-                write_allowed: self.allow_writes,
-                permission_policy: if self.allow_writes {
-                    "auto_allow".to_string()
-                } else {
-                    "read_only".to_string()
-                },
-                full_access: matches!(session_mode, Some("bypassPermissions" | "fullAccess"))
-                    && self.allow_writes,
-            },
-            _ => EffectiveCollabPolicy {
-                write_allowed: self.allow_writes,
-                permission_policy: if self.allow_writes {
-                    "ask_user".to_string()
-                } else {
-                    "read_only".to_string()
-                },
-                full_access: false,
-            },
+            "read_only" => "read_only",
+            _ if !self.allow_writes => "read_only",
+            "auto_allow" => "auto_allow",
+            _ => "ask_user",
+        };
+        EffectiveCollabPolicy {
+            write_allowed: permission_policy != "read_only",
+            permission_policy: permission_policy.into(),
+            full_access: full_session && permission_policy == "auto_allow",
         }
     }
 
@@ -335,6 +312,10 @@ pub struct SwarmWorker {
     #[serde(default)]
     pub allowed_paths: Vec<String>,
     pub permission_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_permission_policy: Option<String>,
+    #[serde(default)]
+    pub full_access: bool,
     #[serde(default)]
     pub permission_caveat: Option<String>,
     #[serde(default)]
@@ -816,7 +797,7 @@ mod tests {
             with_mode("follow_session", false, Some("acceptEdits")),
             EffectiveCollabPolicy {
                 write_allowed: true,
-                permission_policy: "auto_allow".into(),
+                permission_policy: "accept_edits".into(),
                 full_access: false,
             }
         );
@@ -969,7 +950,9 @@ mod tests {
     #[test]
     fn parse_board_tags_only_extracts_leading_header_tags() {
         assert_eq!(
-            parse_board_tags("@coordinator [done] [DECISION] 采用 ACP，正文里的 [RESULT] 和 [QUESTION] 忽略"),
+            parse_board_tags(
+                "@coordinator [done] [DECISION] 采用 ACP，正文里的 [RESULT] 和 [QUESTION] 忽略"
+            ),
             vec!["DONE", "DECISION"]
         );
         assert_eq!(

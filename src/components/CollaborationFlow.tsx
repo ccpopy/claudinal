@@ -127,6 +127,7 @@ export interface AddWorkerDraft {
   role: string
   workspaceMode: CollabWorkspaceMode
   writeAllowed: boolean
+  writeLocked?: boolean
   allowedPathsText: string
   brief: string
 }
@@ -219,6 +220,7 @@ const BUILTIN_PROVIDER_LABELS: Record<string, string> = {
 const PERMISSION_POLICY_LABELS: Record<string, string> = {
   follow_session: "跟随会话权限",
   ask_user: "操作前问你",
+  accept_edits: "自动编辑",
   auto_allow: "项目内自动允许",
   read_only: "禁止修改"
 }
@@ -932,13 +934,6 @@ export function stripSemanticTags(
     .trim()
 }
 
-/** 头部已经写明「发给谁」，正文开头的连续 @点名 就不再重复。 */
-export function stripLeadingMentions(text: string): string {
-  return text
-    .replace(/^(?:@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}[\s,，、:：;；]*)+/, "")
-    .trim()
-}
-
 function boardAuthorName(author: string): string {
   const lower = author.toLowerCase()
   if (lower === "coordinator") return "协调者"
@@ -1000,13 +995,18 @@ function shortId(id: string): string {
   return id.length > 8 ? id.slice(0, 8) : id
 }
 
+function reportCollabError(message: string, error: unknown) {
+  console.error("[collab]", message, error)
+  toast.error(message)
+}
+
 function copyText(text: string, label: string) {
   if (typeof navigator === "undefined" || !navigator.clipboard) return
   navigator.clipboard
     .writeText(text)
     .then(() => toast.success(`${label}已复制`))
     .catch((e) => {
-      console.error("[collab] clipboard copy failed:", e)
+      reportCollabError("复制失败", e)
     })
 }
 
@@ -1105,8 +1105,8 @@ export function CollaborationFlow({
   const [discardWorktrees, setDiscardWorktrees] = useState(false)
 
   const [showAddWorkerForm, setShowAddWorkerForm] = useState(false)
-  const [addWorkerDraft, setAddWorkerDraft] = useState<AddWorkerDraft>(() =>
-    defaultAddWorkerDraft(loadCollabSettings(), currentPermissionMode)
+  const [workerForm, setAddWorkerDraft] = useState<AddWorkerDraft>(() =>
+    defaultAddWorkerDraft(loadCollabSettings())
   )
   const [addingWorker, setAddingWorker] = useState(false)
 
@@ -1128,10 +1128,18 @@ export function CollaborationFlow({
 
   const reloadInFlightRef = useRef(false)
 
-  const providerOptions = useMemo(() => {
-    void open
-    return buildAvailableWorkerProviders(loadCollabSettings())
-  }, [open])
+  const cfg = useMemo(() => loadCollabSettings(), [open])
+  const providerOptions = useMemo(() => buildAvailableWorkerProviders(cfg), [cfg])
+  const runtimeSettings = useMemo(
+    () => toCollabRuntimeSettings(cfg, currentPermissionMode),
+    [cfg, currentPermissionMode]
+  )
+  const canWrite = resolveEffectiveCollabPolicy(cfg, currentPermissionMode).writeAllowed
+  const addWorkerDraft = {
+    ...workerForm,
+    writeAllowed: canWrite && workerForm.writeAllowed,
+    writeLocked: !canWrite
+  }
 
   const markBusy = useCallback((key: string, busy: boolean) => {
     setBusyActions((prev) => {
@@ -1180,10 +1188,8 @@ export function CollaborationFlow({
 
   useEffect(() => {
     if (!open || showAddWorkerForm) return
-    setAddWorkerDraft(
-      defaultAddWorkerDraft(loadCollabSettings(), currentPermissionMode)
-    )
-  }, [currentPermissionMode, open, showAddWorkerForm])
+    setAddWorkerDraft(defaultAddWorkerDraft(cfg))
+  }, [cfg, open, showAddWorkerForm])
 
   // Real-time event-driven subscription (replaces V1 2s polling!)
   useEffect(() => {
@@ -1265,7 +1271,6 @@ export function CollaborationFlow({
     if (!title || !goal) return
     setCreatingSwarm(true)
     try {
-      const cfg = loadCollabSettings()
       const created = await collabCreateSwarm({
         cwd,
         title,
@@ -1273,7 +1278,7 @@ export function CollaborationFlow({
         claudeSessionId: currentSessionId ?? null,
         maxWorkers: cfg.maxWorkers,
         maxChallengeRounds: cfg.maxChallengeRounds,
-        settings: toCollabRuntimeSettings(cfg, currentPermissionMode)
+        settings: runtimeSettings
       })
       upsertSwarmState(created)
       setSelectedLegacyFlowId(null)
@@ -1283,12 +1288,13 @@ export function CollaborationFlow({
       setShowNewSwarmForm(false)
       toast.success("任务已创建")
     } catch (e) {
-      console.error("[collab] collabCreateSwarm failed:", e)
+      reportCollabError("创建任务失败", e)
     } finally {
       setCreatingSwarm(false)
     }
   }, [
-    currentPermissionMode,
+    cfg,
+    runtimeSettings,
     cwd,
     currentSessionId,
     newSwarmDraft,
@@ -1307,7 +1313,7 @@ export function CollaborationFlow({
           description: `已保留独立副本：${retained.join("、")}`,
         } : undefined)
       } catch (e) {
-        console.error("[collab] collabDeleteSwarm failed:", e)
+        reportCollabError("删除任务失败", e)
       } finally {
         markBusy(key, false)
       }
@@ -1322,10 +1328,9 @@ export function CollaborationFlow({
     if (!name || !brief) return
     setAddingWorker(true)
     try {
-      const cfg = loadCollabSettings()
       const updated = await collabAddWorker(
         buildAddWorkerRequest(selectedSwarm.id, addWorkerDraft, cfg),
-        toCollabRuntimeSettings(cfg, currentPermissionMode)
+        runtimeSettings
       )
       upsertSwarmState(updated)
       const addedWorker =
@@ -1336,15 +1341,15 @@ export function CollaborationFlow({
         setSelectedWorkerName(addedWorker.name)
       }
       setActiveTab("workers")
-      setAddWorkerDraft(defaultAddWorkerDraft(cfg, currentPermissionMode))
+      setAddWorkerDraft(defaultAddWorkerDraft(cfg))
       setShowAddWorkerForm(false)
       toast.success("助手已加入")
     } catch (e) {
-      console.error("[collab] collabAddWorker failed:", e)
+      reportCollabError("添加助手失败", e)
     } finally {
       setAddingWorker(false)
     }
-  }, [addWorkerDraft, currentPermissionMode, selectedSwarm, upsertSwarmState])
+  }, [addWorkerDraft, cfg, runtimeSettings, selectedSwarm, upsertSwarmState])
 
   const handlePostBoard = useCallback(async () => {
     if (!selectedSwarm) return
@@ -1358,7 +1363,7 @@ export function CollaborationFlow({
         text,
         replyToSeq: boardDraft.replyToSeq,
         wakeMentions: boardDraft.wakeMentions
-      })
+      }, runtimeSettings)
       setSwarms((prev) =>
         applyCollabEvent(
           prev,
@@ -1372,11 +1377,11 @@ export function CollaborationFlow({
         replyToSeq: null
       }))
     } catch (e) {
-      console.error("[collab] collabPostBoard failed:", e)
+      reportCollabError("发布留言失败", e)
     } finally {
       setPostingBoard(false)
     }
-  }, [boardDraft, cwd, selectedSwarm])
+  }, [boardDraft, cwd, runtimeSettings, selectedSwarm])
 
   const handleSendWorkerMessage = useCallback(async () => {
     if (!selectedSwarm || !selectedWorkerName) return
@@ -1389,12 +1394,12 @@ export function CollaborationFlow({
         workerName: selectedWorkerName,
         message,
         challenge: workerChallengeMode
-      })
+      }, runtimeSettings)
       upsertSwarmState(updated)
       setWorkerMessageDraft("")
       setWorkerChallengeMode(false)
     } catch (e) {
-      console.error("[collab] collabSendWorker failed:", e)
+      reportCollabError("发送消息失败", e)
     } finally {
       setSendingWorkerMessage(false)
     }
@@ -1403,7 +1408,8 @@ export function CollaborationFlow({
     selectedWorkerName,
     upsertSwarmState,
     workerChallengeMode,
-    workerMessageDraft
+    workerMessageDraft,
+    runtimeSettings
   ])
 
   const handleCancelWorker = useCallback(
@@ -1414,7 +1420,7 @@ export function CollaborationFlow({
         const updated = await collabCancelWorker(swarmId, workerName)
         upsertSwarmState(updated)
       } catch (e) {
-        console.error("[collab] collabCancelWorker failed:", e)
+        reportCollabError("取消执行失败", e)
       } finally {
         markBusy(key, false)
       }
@@ -1430,7 +1436,7 @@ export function CollaborationFlow({
         const updated = await collabCloseWorker(swarmId, workerName, false)
         upsertSwarmState(updated)
       } catch (e) {
-        console.error("[collab] collabCloseWorker failed:", e)
+        reportCollabError("关闭助手失败", e)
       } finally {
         markBusy(key, false)
       }
@@ -1452,16 +1458,17 @@ export function CollaborationFlow({
           swarmId,
           workerName,
           configId,
-          value
+          value,
+          runtimeSettings
         )
         upsertSwarmState(updated)
       } catch (e) {
-        console.error("[collab] collabSetWorkerConfig failed:", e)
+        reportCollabError("更新助手设置失败", e)
       } finally {
         markBusy(key, false)
       }
     },
-    [markBusy, upsertSwarmState]
+    [markBusy, runtimeSettings, upsertSwarmState]
   )
 
   const handleResolvePermission = useCallback(
@@ -1482,7 +1489,7 @@ export function CollaborationFlow({
         )
         upsertSwarmState(updated)
       } catch (e) {
-        console.error("[collab] collabResolvePermission failed:", e)
+        reportCollabError("提交审批失败", e)
       } finally {
         markBusy(key, false)
       }
@@ -1499,7 +1506,7 @@ export function CollaborationFlow({
         await collabOpenProviderLogin(provider, overrides)
         toast.success("已打开登录窗口，请在终端里完成登录")
       } catch (e) {
-        console.error("[collab] collabOpenProviderLogin failed:", e)
+        reportCollabError("打开登录窗口失败", e)
       } finally {
         markBusy(key, false)
       }
@@ -1524,9 +1531,11 @@ export function CollaborationFlow({
       })
       upsertSwarmState(updated)
       setVerifyCommand("")
-      toast.success("检查已运行完成")
+      const result = updated.verifications.at(-1)
+      if (result?.exitCode === 0) toast.success("检查通过")
+      else toast.error("检查未通过")
     } catch (e) {
-      console.error("[collab] collabVerifySwarm failed:", e)
+      reportCollabError("运行检查失败", e)
     } finally {
       setRunningVerify(false)
     }
@@ -2634,6 +2643,7 @@ function AddWorkerFormCard({
             </Label>
             <Switch
               id="worker-add-write"
+              disabled={draft.writeLocked}
               checked={draft.writeAllowed}
               onCheckedChange={(writeAllowed) => onChange({ writeAllowed })}
             />
@@ -3162,7 +3172,8 @@ function WorkerWorkbenchTabView({
               <Select
                 key={opt.id}
                 value={opt.currentValue}
-                disabled={configBusy || activeWorker.status === "closed"}
+                disabled={configBusy || activeWorker.status === "closed" ||
+                  ((opt.id === "mode" || opt.category === "mode") && canCancel)}
                 aria-label={`${activeWorker.name} ${opt.name}`}
                 title={opt.name}
                 onChange={(e) =>

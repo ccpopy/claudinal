@@ -1212,15 +1212,17 @@ export async function collabAddWorker(
 }
 
 export async function collabSendWorker(
-  req: CollabSendWorkerRequest
+  req: CollabSendWorkerRequest,
+  settings?: CollabRuntimeSettings
 ): Promise<SwarmSession> {
-  return invoke<SwarmSession>("collab_send_worker", { req })
+  return invoke<SwarmSession>("collab_send_worker", { req, settings })
 }
 
 export async function collabPostBoard(
-  req: CollabPostBoardRequest
+  req: CollabPostBoardRequest,
+  settings?: CollabRuntimeSettings
 ): Promise<BoardMessage> {
-  return invoke<BoardMessage>("collab_post_board", { req })
+  return invoke<BoardMessage>("collab_post_board", { req, settings })
 }
 
 export async function collabCancelWorker(
@@ -1246,13 +1248,15 @@ export async function collabSetWorkerConfig(
   swarmId: string,
   workerName: string,
   configId: string,
-  value: string
+  value: string,
+  settings?: CollabRuntimeSettings
 ): Promise<SwarmSession> {
   return invoke<SwarmSession>("collab_set_worker_config", {
     swarmId,
     workerName,
     configId,
-    value
+    value,
+    settings
   })
 }
 

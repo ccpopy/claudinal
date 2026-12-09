@@ -532,9 +532,10 @@ function buildCollaborationPrompt(
     cfg.defaultWorkspaceMode === "worktree"
       ? "worktree（独立 Git Worktree 隔离）"
       : "inherit（共享目录；目录不重叠优先并行，可能重叠再用 worktree）"
+  const verifyTool = permissionMode === "fullAccess" || permissionMode === "bypassPermissions" ? "swarm_verify" : "主会话的命令工具"
   const permissionLine = effective.fullAccess
     ? "当前会话为全部权限：可直接委派写代码任务（writeAllowed=true），助手自动继承完整修改权限，勿把编码任务限制为只读。"
-    : effective.writeAllowed && effective.permissionPolicy === "auto_allow"
+    : ["auto_allow", "accept_edits"].includes(effective.permissionPolicy)
       ? "当前会话允许自动编辑：编码任务可设 writeAllowed=true，助手可直接修改分配范围内的文件。"
       : effective.writeAllowed
         ? "当前会话允许修改代码（敏感操作将询问用户）：编码任务可设 writeAllowed=true，并写清 allowedPaths。"
@@ -544,7 +545,7 @@ function buildCollaborationPrompt(
   const header = [
     `${COLLAB_PREFIX_TAG} 你是统筹者与独立审核者（Router–Worker + Review Gate），请使用已加载的 claudinal_collab MCP 工具组织多 Agent 协同完成本任务。`,
     `分工与并行：先调用 swarm_status 查看可用助手与权限，再 swarm_create 创建蜂群；按前后端/模块规划拆分任务，明确各助手文件边界与共享接口契约（禁止多助手修改同一文件），并行 swarm_add_worker 派发助手（如 Antigravity / Codex / Claude / OpenCode / 自定义 ACP；目录不重叠优先共享目录并行，可能重叠再用 worktree）。`,
-    `静默等待与独立验收：派发后调用 swarm_wait(swarmId, waitForIdle=true) 静默等待全部助手收尾，避免过程打扰；助手完成后务必独立审核实际改动（核查 changedFiles / git diff）并调用 swarm_verify 验证，发现问题用 swarm_send(challenge=true) 带具体文件路径与行号打回返工（最多 ${cfg.maxChallengeRounds} 轮），验收通过后再汇总交付。`,
+    `静默等待与独立验收：派发后调用 swarm_wait(swarmId, waitForIdle=true) 静默等待全部助手收尾，避免过程打扰；助手完成后务必独立审核实际改动（核查 changedFiles / git diff）并调用${verifyTool}验证，发现问题用 swarm_send(challenge=true) 带具体文件路径与行号打回返工（最多 ${cfg.maxChallengeRounds} 轮），验收通过后再汇总交付。`,
     `权限策略：${permissionLine}`,
     `配置：默认 ${cfg.defaultProvider}；已启用 ${enabledProviders.length ? enabledProviders.join("/") : "无"}；工作区 ${workspaceLabel}；最大并发 ${cfg.maxWorkers}。`
   ].join("\n")

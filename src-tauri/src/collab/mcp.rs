@@ -442,7 +442,7 @@ pub(crate) fn tools_list(is_worker: bool) -> Value {
             },
             {
                 "name": "swarm_verify",
-                "description": "Run a real supervised shell verification command in the swarm repo or a specific worker's worktree and post the [RESULT] to the board.",
+                "description": "Run a supervised shell verification under full access and post its [RESULT]. With a restricted grant, use the main session's normal command tool.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1007,11 +1007,17 @@ mod tests {
             Some(broker.clone()),
         )
         .await;
-        let status_json: Value =
-            serde_json::from_str(status_res[0]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let status_json: Value = serde_json::from_str(
+            status_res[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(status_json["settings"]["effectiveFullAccess"], json!(true));
-        assert_eq!(status_json["settings"]["effectiveWriteAllowed"], json!(true));
+        assert_eq!(
+            status_json["settings"]["effectiveWriteAllowed"],
+            json!(true)
+        );
         assert_eq!(
             status_json["settings"]["effectivePermissionPolicy"],
             json!("auto_allow")

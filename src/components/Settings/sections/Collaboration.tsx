@@ -735,10 +735,7 @@ function AdvancedPolicy({
                 value={allowedPathsText}
                 onChange={(event) =>
                   onUpdate({
-                    defaultAllowedPaths: event.target.value
-                      .split(/\r?\n/)
-                      .map((line) => line.trim())
-                      .filter(Boolean)
+                    defaultAllowedPaths: event.target.value.split(/\r?\n/)
                   })
                 }
                 placeholder={"src\nsrc-tauri/src"}
@@ -1335,6 +1332,7 @@ export function Collaboration() {
     const sanitized: CollabSettings = {
       ...cfg,
       settingsVersion: CURRENT_COLLAB_SETTINGS_VERSION,
+      defaultAllowedPaths: cfg.defaultAllowedPaths.map((line) => line.trim()).filter(Boolean),
       maxWorkers: clampMaxWorkers(cfg.maxWorkers),
       maxChallengeRounds: clampMaxChallengeRounds(cfg.maxChallengeRounds),
       customAcpProviders: cfg.customAcpProviders.map((item) => ({
