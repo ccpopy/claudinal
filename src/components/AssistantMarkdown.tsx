@@ -10,14 +10,17 @@ import {
 } from "react"
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
+import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
-import { LocalFileContextMenu, loadAvailableOpenTargets } from "@/components/LocalFileContextMenu"
+import { TurnFilesContext, LocalFileContextMenu, loadAvailableOpenTargets } from "@/components/LocalFileContextMenu"
 import { LocalFileIcon } from "@/components/LocalFileIcon"
-import { openPath, openPathWith } from "@/lib/ipc"
+import { openPath, openPathWith, type LocalPathInfo } from "@/lib/ipc"
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { relPath } from "@/lib/diff"
 import { classifyReference, type LocalFileReference } from "@/lib/localPath"
 import { remarkReferenceSources } from "@/lib/markdownReferences"
 import { rehypeStreamWords, useStreamReveal } from "@/lib/streamWords"
-import { loadLocalFileStatus, localFileUnavailableReason } from "@/lib/localFileStatus"
+import { resolveFileIntent, localFileUnavailableReason } from "@/lib/localFileStatus"
 import { cn } from "@/lib/utils"
 
 interface Props {
@@ -34,11 +37,18 @@ export const MarkdownCommandsContext = createContext<readonly string[] | undefin
 function LocalReferenceButton({ reference, children, className }: { reference: LocalFileReference; children: React.ReactNode; className?: string }) {
   const [issue, setIssue] = useState<string | null>(null)
   const [opening, setOpening] = useState(false)
-  const open = async () => {
+  const turn = useContext(TurnFilesContext)
+  const [choices, setChoices] = useState<LocalPathInfo[]>([])
+  const open = async (selected?: LocalPathInfo) => {
     if (opening) return
     setOpening(true)
     try {
-      const info = await loadLocalFileStatus(reference)
+      const info = selected ?? await resolveFileIntent(reference, turn)
+      if (Array.isArray(info)) {
+        setChoices(info)
+        return
+      }
+      setChoices([])
       const reason = localFileUnavailableReason(info)
       if (reason) {
         setIssue(reason)
@@ -61,13 +71,24 @@ function LocalReferenceButton({ reference, children, className }: { reference: L
     }
   }
   return (
-    <LocalFileContextMenu reference={reference}>
-      <button type="button" className={className} onClick={() => void open()} title={issue ?? (reference.needsConfirmation ? "检查此本地路径；确认存在后打开" : undefined)} aria-busy={opening}>
-        {!reference.needsConfirmation && <LocalFileIcon path={reference.path} />}
-        <span>{children}</span>
-        {issue && <span className="ml-1 text-xs text-muted-foreground" role="status">（{issue}）</span>}
-      </button>
-    </LocalFileContextMenu>
+    <>
+      <LocalFileContextMenu reference={reference}>
+        <button type="button" className={className} onClick={() => void open()} title={issue ?? (reference.needsConfirmation ? "检查此本地路径；确认存在后打开" : undefined)} aria-busy={opening}>
+          {opening ? <Loader2 aria-hidden className="size-3.5 animate-spin" /> : !reference.needsConfirmation && <LocalFileIcon path={reference.path} />}
+          <span>{children}</span>
+          {issue && <span className="ml-1 text-xs text-muted-foreground" role="status">（{issue}）</span>}
+        </button>
+      </LocalFileContextMenu>
+      {choices.length > 0 && <Dialog open onOpenChange={() => setChoices([])}>
+        <DialogContent aria-describedby={undefined}>
+          <DialogHeader><DialogTitle>选择同名文件</DialogTitle></DialogHeader>
+          <div className="max-h-[60vh] overflow-auto">
+            {choices.map((file) => <button key={file.path} type="button" className="block w-full rounded-md px-2 py-2 text-left text-sm break-all hover:bg-accent focus-visible:bg-accent"
+              onClick={() => void open(file)}>{relPath(file.path, reference.searchRoot)}</button>)}
+          </div>
+        </DialogContent>
+      </Dialog>}
+    </>
   )
 }
 

@@ -1,10 +1,11 @@
 import type { ClaudeEvent, ContentBlock } from "../types/events"
 import type { UIBlock, UIEntry, UIMessage } from "../types/ui"
-import { decodeCliCommandEnvelope } from "./commandRegistry"
+import { decodeCliCommandEnvelope, isTerminalCommand } from "./commandRegistry"
+import { mergeSlashCommands } from "./slashCommands"
 import { splitUploadedFileText } from "./fileAttachments"
 import { parseSkillContent, skillLoadFromEvent, SKILL_META_PROMPT_PREFIX } from "./skillContent"
 import { activityLabel, eventUserText, isAuthoredUserMessage, markAuthoredEvent, originKind, queuedCommandPrompt, userActivityCategory } from "./messageOrigin"
-import { guideResultOutcome, isBackgroundBatchReceipt } from "./submission"
+import { abandonedBlockIndex, guideResultOutcome, isBackgroundBatchReceipt } from "./submission"
 import {
   initSubagentRegistry,
   isForwardedSubagentEvent,
@@ -26,6 +27,9 @@ export interface State {
   /** 已隐藏中断协议消息，等待对应 result 到达并归一成 interrupted。 */
   pendingInterruption: boolean
   subagents: SubagentRegistry
+  /** CLI totals belong to one process, including results hidden while agents finish. */
+  lastCostUsd?: number
+  pendingCostUsd?: number
 }
 
 export type Action =
@@ -84,7 +88,7 @@ export function reduce(state: State, action: Action): State {
     return { ...state, entries: state.entries.filter(keep), ...(pending ? { pendingInputs: pending } : {}) }
   }
   if (action.kind === "runtime_exited") {
-    return { ...state, hiddenStream: false, pendingInterruption: false, subagents: settleSubagentRegistryForResume(state.subagents), entries: closeStreamingEntries(state.entries, Date.now()).map((entry) => entry.kind === "message"
+    return { ...state, lastCostUsd: undefined, pendingCostUsd: undefined, hiddenStream: false, pendingInterruption: false, subagents: settleSubagentRegistryForResume(state.subagents), entries: withoutRetryStatus(closeStreamingEntries(state.entries, Date.now())).map((entry) => entry.kind === "message"
       ? { ...entry, streaming: false, deliveryState: entry.deliveryState === "writing" || entry.deliveryState === "awaiting_ack" ? "delivery_unknown" : entry.deliveryState } : entry) }
   }
   if (action.kind === "reset") return init()
@@ -182,6 +186,7 @@ function parseTs(ev: unknown): number {
 
 function reduceEvent(state: State, ev: ClaudeEvent, transition?: SubagentTransition): State {
   if (!ev || typeof ev !== "object") return state
+  if (ev.type === "keep_alive" || ev.type === "command_lifecycle") return state
   if (isBackgroundBatchReceipt(ev)) return state
   if (!isForwardedSubagentEvent(ev)) ev = markAuthoredEvent(ev, state.entries)
   const ts = parseTs(ev)
@@ -213,14 +218,14 @@ function reduceEvent(state: State, ev: ClaudeEvent, transition?: SubagentTransit
     }
   }
   if (t === "user") return reduceUser(state, ev as Record<string, unknown>, ts)
-  if (isInternalGeneratedEvent(ev)) return state
+  if ((ev as Record<string, unknown>).isMeta === true || isNoResponseAssistantEvent(ev as Record<string, unknown>)) return state
   // GUI 软中断写入的 interrupt control_request 会让 CLI 在 stdout 回一条
   // control_response 回执：纯协议事件，显式忽略，避免落进 unknown 渲染脏行
   if (t === "control_response" || t === "control_cancel_request") return state
 
   if (t === "system") return reduceSystem(state, ev as Record<string, unknown>, ts)
   if (t === "stream_event")
-    return reduceStreamEvent(state, (ev as Record<string, unknown>).event, ts)
+    return reduceStreamEvent(state, ev, ts)
   if (t === "assistant") return reduceAssistant(state, ev as Record<string, unknown>, ts)
   if (t === "attachment")
     return reduceAttachment(state, ev as Record<string, unknown>, ts)
@@ -262,13 +267,24 @@ function reduceAttachment(state: State, ev: Record<string, unknown>, ts: number)
 function eventStrings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
-function hasDiagnostics(value: unknown): boolean {
-  return Array.isArray(value) ? value.length > 0 : !!value && (typeof value !== "object" || Object.keys(value).length > 0)
+
+function extensionErrors(value: unknown): string[] {
+  const items = Array.isArray(value) ? value : isPlainRecord(value) ? Object.values(value) : []
+  return items.flatMap((error) => {
+    if (typeof error === "string") return [error]
+    if (!isPlainRecord(error)) return []
+    const name = error.plugin ?? error.name
+    const reason = error.message ?? error.error
+    const details = [name, reason].filter((part) => typeof part === "string" && part).join(" · ")
+    return details ? [details] : []
+  })
 }
 
 function reduceSystem(state: State, ev: Record<string, unknown>, ts: number): State {
   const sub = ev.subtype as string | undefined
   if (sub === "init") {
+    const terminalSlashCommands = eventStrings(ev.terminal_slash_commands)
+    const skills = eventStrings(ev.skills)
     const entry: Extract<UIEntry, { kind: "system_init" }> = {
       kind: "system_init",
       runtimeId: ev.claudinalRuntimeId as string | undefined,
@@ -280,8 +296,10 @@ function reduceSystem(state: State, ev: Record<string, unknown>, ts: number): St
       mcpServers:
         Array.isArray(ev.mcp_servers) ? ev.mcp_servers.filter((server): server is { name: string; status: string } => !!server && typeof server.name === "string" && typeof server.status === "string") : [],
       tools: eventStrings(ev.tools),
-      skills: eventStrings(ev.skills),
-      slashCommands: eventStrings(ev.slash_commands),
+      skills,
+      terminalSlashCommands,
+      slashCommands: mergeSlashCommands(eventStrings(ev.slash_commands), skills)
+        .filter((name) => !isTerminalCommand(name, terminalSlashCommands)),
       agents: eventStrings(ev.agents),
       plugins: Array.isArray(ev.plugins) ? ev.plugins.flatMap((plugin: unknown) => typeof plugin === "string" ? [plugin] : plugin && typeof plugin === "object" && typeof (plugin as { name?: unknown }).name === "string" ? [(plugin as { name: string }).name] : []) : undefined,
       version: ev.claude_code_version as string | undefined,
@@ -294,27 +312,72 @@ function reduceSystem(state: State, ev: Record<string, unknown>, ts: number): St
     const entries = state.entries.slice()
     if (index >= 0) entries[index] = { ...entry, ts: entries[index].ts }
     else entries.push(entry)
-    if (hasDiagnostics(ev.mcp_server_errors) || hasDiagnostics(ev.plugin_errors)) {
-      entries.push({ kind: "stderr", line: `部分扩展未加载：${JSON.stringify({ mcp: ev.mcp_server_errors, plugins: ev.plugin_errors })}`, ts })
+    const errors = [...extensionErrors(ev.mcp_server_errors), ...extensionErrors(ev.plugin_errors)]
+    if (errors.length) {
+      const line = `部分扩展未加载：${errors.join("\n")}`
+      if (index < 0 || !entries.some((item) => item.kind === "stderr" && item.line === line)) {
+        entries.push({ kind: "stderr", line, ts })
+      }
     }
+    return { ...state, entries }
+  }
+  if (sub === "commands_changed" && Array.isArray(ev.commands)) {
+    // The SDK sends the entire replacement list, including newly discovered skills.
+    for (let i = state.entries.length - 1; i >= 0; i--) {
+      const entry = state.entries[i]
+      if (entry.kind !== "system_init") continue
+      if (entry.sessionId && ev.session_id && ev.session_id !== entry.sessionId) return state
+      const descriptions = new Map<string, string>()
+      for (const command of ev.commands) {
+        if (!isPlainRecord(command) || typeof command.name !== "string") continue
+        const label = [command.description, command.argumentHint].filter((part) => typeof part === "string" && part).join(" ")
+        for (const name of mergeSlashCommands([command.name], eventStrings(command.aliases))) {
+          if (!isTerminalCommand(name, entry.terminalSlashCommands) && (!descriptions.has(name) || command.builtin)) descriptions.set(name, label)
+        }
+      }
+      const entries = state.entries.slice()
+      entries[i] = { ...entry, slashCommands: [...descriptions.keys()], commandDescriptions: Object.fromEntries(descriptions) }
+      return { ...state, entries }
+    }
+    return state
+  }
+  if (sub === "informational") {
+    const warning = ev.level === "warning" || ev.prevent_continuation === true
+    if ((!warning && ev.level === "info") || typeof ev.content !== "string" || !ev.content.trim()) return state
+    const toolUseId = typeof ev.tool_use_id === "string" ? ev.tool_use_id : undefined
+    const entry: UIEntry = { kind: "system_status", severity: warning ? "warning" : "notice", status: ev.content, toolUseId, ts }
+    const entries = state.entries.slice()
+    const index = toolUseId ? entries.findIndex((item) => item.kind === "system_status" && item.toolUseId === toolUseId) : -1
+    if (index < 0) entries.push(entry)
+    else entries[index] = entry
     return { ...state, entries }
   }
   if (sub === "api_retry") {
     // One live row per outage: later attempts update it instead of stacking.
     const attempt = typeof ev.attempt === "number" ? `（第 ${ev.attempt} 次${typeof ev.max_retries === "number" ? ` / 共 ${ev.max_retries} 次` : ""}）` : ""
-    const entry = { kind: "system_status" as const, status: `${RETRY_STATUS_PREFIX}${attempt}`, ts }
+    const limit = ev.usage_limit
+    const reset = isPlainRecord(limit) && typeof limit.resets_at === "number" ? new Date(limit.resets_at * 1000) : null
+    const status = reset && Number.isFinite(reset.getTime())
+      ? `等待额度恢复 · ${reset.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 重置`
+      : `CLI 正在恢复连接${attempt}`
+    const entry = { kind: "system_status" as const, severity: "retry" as const, status, ts }
     return { ...state, entries: [...withoutRetryStatus(state.entries), entry] }
   }
-  if (sub === "status") {
-    return {
-      ...state,
-      entries: [...state.entries, { kind: "system_status", status: (ev.status as string) ?? "", ts }]
-    }
+  if (sub === "session_writes_lost") {
+    const lost = eventStrings(ev.lost)
+    const affected = [lost.includes("transcript") && "对话记录", lost.includes("global_config") && "全局配置"].filter(Boolean).join("和")
+    const reason = ev.error_code === "EDQUOT" ? "磁盘配额已用尽" : ev.error_code === "ENOSPC" ? "磁盘空间不足" : "写入失败"
+    const status = `${reason}，部分${affected || "数据"}未保存`
+    return { ...state, entries: [...state.entries, { kind: "system_status", severity: "warning", status, ts }] }
   }
+  if (sub === "status") {
+    if (ev.compact_result !== "failed") return state
+    const status = typeof ev.compact_error === "string" && ev.compact_error ? `上下文压缩失败：${ev.compact_error}` : "上下文压缩失败"
+    return { ...state, entries: [...state.entries, { kind: "system_status", severity: "warning", status, ts }] }
+  }
+  if (sub === "ui_invalidate" || sub === "session_state_changed") return state
   return appendUnknown(state, ev as ClaudeEvent, ts)
 }
-
-const RETRY_STATUS_PREFIX = "CLI 正在恢复连接"
 
 /** Retry rows only describe an ongoing outage; any new response means it recovered. */
 function withoutRetryStatus(entries: UIEntry[]): UIEntry[] {
@@ -322,7 +385,7 @@ function withoutRetryStatus(entries: UIEntry[]): UIEntry[] {
 }
 
 function isRetryStatus(entry: UIEntry): boolean {
-  return entry.kind === "system_status" && entry.status.startsWith(RETRY_STATUS_PREFIX)
+  return entry.kind === "system_status" && entry.severity === "retry"
 }
 
 /** Assistant output produced while background subagents are still pending is progress, not the final reply. */
@@ -330,9 +393,9 @@ function isBackgroundActivity(state: State): boolean {
   return state.subagents.cycleActive && !subagentCycleReadyForFinal(state.subagents)
 }
 
-function reduceStreamEvent(state: State, raw: unknown, ts: number): State {
-  if (!raw || typeof raw !== "object") return state
-  const inner = raw as Record<string, unknown>
+function reduceStreamEvent(state: State, frame: Record<string, unknown>, ts: number): State {
+  const inner = frame.event
+  if (!isPlainRecord(inner)) return state
   const t = inner.type as string
 
   if (t === "message_start") {
@@ -369,8 +432,18 @@ function reduceStreamEvent(state: State, raw: unknown, ts: number): State {
   if (idx < 0) return state
   const entries = state.entries.slice()
   const cur = entries[idx] as UIMessage
-  const blocks = cur.blocks.slice()
+  if (t === "message_stop") {
+    const from = abandonedBlockIndex(frame.abandoned_blocks, cur.id)
+    if (from === 0) entries.splice(idx, 1)
+    else {
+      const blocks = from !== undefined && from < cur.blocks.length
+        ? cur.blocks.slice(0, from) : cur.blocks
+      entries[idx] = { ...cur, blocks, streaming: false, stopTs: ts }
+    }
+    return { ...state, entries }
+  }
 
+  const blocks = cur.blocks.slice()
   if (t === "content_block_start") {
     const cb = (inner.content_block as Record<string, unknown>) ?? {}
     const blkType = (cb.type as string) ?? "unknown"
@@ -450,13 +523,8 @@ function reduceStreamEvent(state: State, raw: unknown, ts: number): State {
     entries[idx] = {
       ...cur,
       stopReason: stopReason ?? cur.stopReason,
-      usage: usage ?? cur.usage
+      usage: usage ? { ...cur.usage, ...usage } : cur.usage
     }
-    return { ...state, entries }
-  }
-
-  if (t === "message_stop") {
-    entries[idx] = { ...cur, streaming: false, stopTs: ts }
     return { ...state, entries }
   }
 
@@ -492,7 +560,7 @@ function reduceAssistant(state: State, ev: Record<string, unknown>, ts: number):
       // Reconcile monotonically so a snapshot cannot erase visible content.
       blocks: reconcileAssistantBlocks(cur.blocks, blocks),
       model: (msg.model as string | undefined) ?? cur.model,
-      usage: (msg.usage as Record<string, unknown> | undefined) ?? cur.usage,
+      usage: msg.usage ? { ...cur.usage, ...(msg.usage as Record<string, unknown>) } : cur.usage,
       stopReason:
         (msg.stop_reason as string | null | undefined) ?? cur.stopReason ?? null,
       apiError: apiError || cur.apiError,
@@ -633,15 +701,6 @@ function reduceUser(state: State, ev: Record<string, unknown>, ts: number): Stat
 // 同一张图配 2 个占位会错位）。fallback 用 basename。
 const INTERRUPTED_USER_SENTINEL = "[Request interrupted by user]"
 const NO_RESPONSE_SENTINEL = "No response requested."
-
-function isInternalGeneratedEvent(ev: ClaudeEvent): boolean {
-  if (!ev || typeof ev !== "object") return false
-  const obj = ev as Record<string, unknown>
-  // 子代理 transcript 是 Claude 内部 Task 会话，不应作为主聊天内容展示。
-  if (obj.isSidechain === true) return true
-  if (obj.isMeta === true) return true
-  return isNoResponseAssistantEvent(obj)
-}
 
 function soleTextOf(ev: Record<string, unknown>): string | undefined {
   const msg = (ev.message as Record<string, unknown> | undefined) ?? {}
@@ -853,6 +912,19 @@ export function markInterruptedResult(
   return { ...event, terminal_reason: "interrupted" }
 }
 
+function resultCostUsd(ev: Record<string, unknown>, previous: number | undefined): number | undefined {
+  const usage = ev.model_usage_since_last_result
+  if (isPlainRecord(usage)) {
+    const charges = Object.values(usage).map((model) => isPlainRecord(model) ? model.costUSD : undefined)
+    if (charges.length && charges.every((cost): cost is number => typeof cost === "number" && Number.isFinite(cost))) {
+      return charges.reduce((sum, cost) => sum + cost, 0)
+    }
+  }
+  const total = ev.total_cost_usd
+  if (typeof total !== "number" || !Number.isFinite(total)) return undefined
+  return previous === undefined || total < previous || ev.result_index === 0 ? total : total - previous
+}
+
 function reduceResult(
   state: State,
   ev: Record<string, unknown>,
@@ -861,12 +933,17 @@ function reduceResult(
 ): State {
   // 网关漏发 message_stop 时这里兜底收尾残留 streaming 消息
   const entries = withoutRetryStatus(closeStreamingEntries(state.entries, ts))
+  const charge = resultCostUsd(ev, state.lastCostUsd)
+  const turnCostUsd = charge === undefined ? state.pendingCostUsd : (state.pendingCostUsd ?? 0) + charge
+  const lastCostUsd = typeof ev.total_cost_usd === "number" ? ev.total_cost_usd : undefined
   // Claude CLI 的异步 Agent 会让前台 assistant turn 暂时结束并发出 result，
   // 随后再由 task-notification 唤醒主会话。此时 result 只是等待边界：
   // 收掉块级流式光标，但不插入“完成”卡，也不切断同一 RunGroup。
   if (disposition === "intermediate") {
     return {
       ...state,
+      lastCostUsd,
+      pendingCostUsd: turnCostUsd,
       entries,
       hiddenStream: false,
       pendingInterruption: false
@@ -886,15 +963,16 @@ function reduceResult(
       ? [{ id: entry.id, attemptId: entry.attemptId, received: entry.deliveryState === "acknowledged" }] : [])).continued
   return {
     ...state,
+    lastCostUsd,
+    pendingCostUsd: undefined,
     entries: [
       ...entries,
       {
         kind: "result",
         subtype: ev.subtype as string | undefined,
         result: ev.result as string | undefined,
-        // 部分兼容网关把错误详情放在 error 字段而非 result
-        error: typeof ev.error === "string" ? ev.error : undefined,
-        totalCostUsd: ev.total_cost_usd as number | undefined,
+        error: (typeof ev.error === "string" && ev.error.trim()) || eventStrings(ev.errors).join("\n") || undefined,
+        turnCostUsd,
         durationMs: ev.duration_ms as number | undefined,
         durationApiMs: ev.duration_api_ms as number | undefined,
         numTurns: ev.num_turns as number | undefined,
@@ -993,7 +1071,9 @@ function findMergeableAssistantIdx(entries: UIEntry[], id: string): number {
     if (e.kind === "result") return -1
     if (e.kind !== "message") continue
     const message = e as UIMessage
-    if (isAuthoredUserMessage(message)) return -1
+    // A local guide can appear between the last delta and the CLI snapshot
+    // for the same assistant message. It does not start a new turn.
+    if (isAuthoredUserMessage(message) && message.delivery !== "guide") return -1
     if (message.role === "user") continue
     return message.id === id ? i : -1
   }

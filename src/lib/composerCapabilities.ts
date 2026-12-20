@@ -2,35 +2,17 @@ import type { CliCapabilities, SessionSettingsPatch } from "./ipc"
 import type { ComposerFeatureCapabilities, ComposerRuntimeConfig } from "./composerPrefs"
 import type { InstalledCliSnapshot } from "./installedCliCapabilities"
 
-/** Preflight belongs to the next launch; only session IPC can identify a run. */
-export function capturedRuntimeCapabilities(observed: CliCapabilities | null): CliCapabilities {
-  if (observed) return observed
-  return {
-    executablePath: "", resolvedVersion: "unknown", installKind: "unknown", fingerprint: "",
-    checkedAt: new Date().toISOString(), certification: "Captured runtime capabilities unavailable", evidence: {},
-    coreStream: "unknown", userMessageReplay: "unknown", midTurnInput: "unknown", immediateGuide: "unknown", hookEvents: "unknown",
-    headlessModelCommand: "unknown", nativeUltracodeEffort: "unknown", forkSession: "unknown", interrupt: "unknown",
-    subagentTextForwarding: "unknown", fileCheckpoints: "unknown", runtimeSettingsControl: "unknown",
-    independentUltracode: "unknown", modelSettings: "unknown", autoCompactWindow: "unknown", headlessFastMode: "unknown",
-    promptSuggestions: "unknown", contextUsageSummary: "unknown"
-  }
-}
-
-/** Guides use priority=now only where the CLI supports it; older CLIs read them after running tools. */
-export function guideDelivery(capabilities: CliCapabilities): "guide_now" | "guide_next" {
-  return capabilities.immediateGuide === "supported" ? "guide_now" : "guide_next"
-}
-
 export function guideDescription(immediate: boolean): string {
   return immediate
     ? "立即调整任务：可转入后台的工作会转入后台，否则先中断当前回复再读取"
     : "在当前工具调用结束后读取，不打断执行"
 }
 
-export function composerFeatureCapabilities(installed: InstalledCliSnapshot, runtime?: { capabilities: CliCapabilities; apiLaunchProfileKey: string }, selectedProfileKey?: string): ComposerFeatureCapabilities {
-  const capabilities = runtime && runtime.apiLaunchProfileKey === selectedProfileKey ? runtime.capabilities : installed.capabilities
+export function composerFeatureCapabilities(installed: InstalledCliSnapshot, runtime?: { capabilities: CliCapabilities | null; apiLaunchProfileKey: string }, selectedProfileKey?: string): ComposerFeatureCapabilities {
+  const current = runtime?.apiLaunchProfileKey === selectedProfileKey ? runtime : undefined
+  const capabilities = current ? current.capabilities : installed.capabilities
   const reason = !capabilities
-    ? installed.status === "loading" ? "正在检测所选 CLI，请稍候" : installed.error === "timeout" ? "CLI 检测超时，可在运行环境诊断中重试" : "所选 CLI 能力尚未确认，可在运行环境诊断中检测"
+    ? current ? "会话启动中" : installed.status === "loading" ? "正在检测所选 CLI，请稍候" : installed.error === "timeout" ? "CLI 检测超时，可在运行环境诊断中重试" : "所选 CLI 能力尚未确认，可在运行环境诊断中检测"
     : capabilities.settingsProbeReason === "timeout" ? "CLI 设置控制检测超时，可在运行环境诊断中重试"
       : capabilities.runtimeSettingsControl !== "supported" ? "此 CLI 的设置控制尚未确认，实际响应优先于版本提示" : undefined
   const ultra = capabilities?.independentUltracode === "supported" && capabilities.runtimeSettingsControl === "supported"
@@ -66,7 +48,7 @@ export function canApplyRuntimePatch(patch: SessionSettingsPatch): boolean {
 
 const FAST_REASONS: Readonly<Record<string, string>> = {
   not_first_party: "当前提供商或账号路径未获 Fast 授权；请确认网关与上游支持",
-  model_not_allowed: "当前模型不支持 Fast；请选择 CLI 支持的 Opus 模型",
+  model_not_allowed: "当前模型不支持 Fast，请切换模型",
   extra_usage_disabled: "额外用量未启用；请检查账号的 Usage credits / 额外用量设置",
   sdk_opt_in_required: "CLI 尚未收到本会话 Fast 授权；请显式开启 Fast 并等待回读",
   network_error: "Fast 资格检查失败；请检查连接与网关兼容性",
@@ -89,6 +71,6 @@ export function ultracodeStatusText(selected: boolean, actual?: ComposerRuntimeC
   if (pending) return "待应用"
   if (!selected) return actual?.ultracode === true ? "CLI 仍开启，关闭待确认" : null
   if (actual?.ultracode === true) return null
-  if (actual?.ultracodeRequested && actual.ultracodeAvailable === false) return "CLI 判定不可用：需开启 Dynamic workflows，或受模型/组织策略限制"
+  if (actual?.ultracodeRequested && actual.ultracodeAvailable === false) return "请检查动态工作流、模型或组织限制"
   return actual?.ultracode === false ? "CLI 未生效" : "待 CLI 确认"
 }

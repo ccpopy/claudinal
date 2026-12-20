@@ -41,6 +41,7 @@ interface Props {
 }
 
 interface SettingsWorkspaceProps {
+  slashCommands?: string[]
   currentCwd?: string | null
   sidebarVisible?: boolean
   initialSection?: string
@@ -50,6 +51,7 @@ interface SettingsWorkspaceProps {
 }
 
 interface SectionProps {
+  slashCommands?: string[]
   cwd?: string | null
   onSelectProject?: (project: Project) => void
   onSelectSession?: (project: Project, session: SessionMeta) => void
@@ -268,6 +270,7 @@ function SectionLoader() {
 }
 
 export function SettingsWorkspace({
+  slashCommands,
   currentCwd,
   sidebarVisible = true,
   initialSection = "general",
@@ -335,6 +338,7 @@ export function SettingsWorkspace({
 	        <Suspense fallback={<SectionLoader />}>
 	          <Cur
               cwd={currentCwd ?? null}
+              slashCommands={slashCommands}
               onSelectProject={onSelectProject}
               onSelectSession={onSelectSession}
               onProjectsChanged={onProjectsChanged}

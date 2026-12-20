@@ -1,21 +1,10 @@
-import { readClaudeSettings, writeClaudeSettings } from "@/lib/ipc"
+import { readClaudeSettings, patchClaudeSettings, type SessionModel } from "@/lib/ipc"
 import { emitSettingsBus } from "@/lib/settingsBus"
 import type { ClaudeEvent, ContentBlock } from "@/types/events"
 import { hasInjectedProvenance } from "./messageOrigin"
 
-// Composer 数据层（重新设计 2026-04-30）：
-//
-// 核心拆分：
-// - **全局默认**（`loadGlobalDefault`）：从 ~/.claude/settings.json + 应用 settings 读取，
-//   作为新会话的初始 model/effort。CLI 自己维护 settings.json 的写入（除非用户在 UI 里
-//   勾选"同步为全局默认"）。
-// - **会话覆盖**（sidecar.composer）：每个会话单独存自己的 model/effort 选择，
-//   resume 同一会话时还原；新会话从全局默认起步。由 App.tsx 在 switchSession 时读、
-//   在用户切换 Picker 时写（写入路径见 ipc.ts patchSessionSidecar）。
-//
-// 旧实现遗留：`claudinal.composer.prefs` 是全局共享的 localStorage，会让所有会话误共享
-// max 等设置；本版仅做"一次性迁移读取"，读完即删，避免污染。
-
+// Global settings supply defaults. A session sidecar owns explicit choices,
+// including transient levels that the CLI disallows in settings.json.
 export interface ComposerPrefs {
   model: string
   effort: string
@@ -46,6 +35,7 @@ export interface ComposerSettingsLayer {
   source: ComposerSettingsScope
   settings: {
     model?: string
+    lockedEffortLevel?: PersistedEffort
     effortLevel?: PersistedEffort
     maxEffortLevel?: PersistedEffort | "max"
     modelSettings?: Record<string, ModelComposerSettings>
@@ -56,6 +46,8 @@ export interface ComposerSettingsLayer {
   }
 }
 export interface ComposerRuntimeConfig {
+  flagSettings?: ComposerSettingsLayer["settings"]
+  policySettings?: ComposerSettingsLayer["settings"]
   model?: string
   effort?: string
   ultracode?: boolean
@@ -73,12 +65,31 @@ export interface ComposerFeatureCapabilities {
   fastModeReason?: string
   autoCompactWindowReason?: string
 }
-export interface ComposerModelCapabilities {
-  supportsEffort?: boolean
-  supportedEffortLevels?: readonly string[]
+export type ComposerModelCapabilities = Pick<SessionModel, "supportsEffort" | "supportedEffortLevels" | "supportsFastMode">
+
+export function sessionModelCatalog(models: SessionModel[], initialModel?: string) {
+  const options = new Map<string, string>()
+  const capabilities: Record<string, ComposerModelCapabilities> = Object.create(null)
+  const canonical: Record<string, string> = Object.create(null)
+  for (const model of models) {
+    const key = model.value === "default" ? "" : model.value
+    if (key) options.set(key, model.displayName || modelDisplayLabel(key))
+    capabilities[key] = model
+    if (model.resolvedModel) {
+      canonical[key] = model.resolvedModel
+      capabilities[model.resolvedModel] ??= model
+    }
+  }
+  // list_models can omit the alias the process was launched with (e.g. opus[1m]).
+  if (initialModel && !options.has(initialModel)) {
+    options.set(initialModel, modelDisplayLabel(initialModel))
+    const base = initialModel.replace(/\[1m\]$/i, "")
+    if (capabilities[base]) capabilities[initialModel] = capabilities[base]
+  }
+  return { options: Array.from(options, ([value, label]) => ({ value, label })), capabilities, canonical }
 }
 
-const PERSISTED_EFFORTS = new Set(["low", "medium", "high", "xhigh"])
+export const PERSISTED_EFFORTS = new Set(["low", "medium", "high", "xhigh"])
 const SETTINGS_PRIORITY: Record<ComposerSettingsScope, number> = { userSettings: 1, projectSettings: 2, localSettings: 3, flagSettings: 4, policySettings: 5 }
 function objectValue(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -105,6 +116,7 @@ function pickComposerSettings(value: unknown): ComposerSettingsLayer["settings"]
   const raw = objectValue(value) ?? {}
   const settings: ComposerSettingsLayer["settings"] = {}
   if (typeof raw.model === "string") settings.model = sanitizeComposerModel(raw.model)
+  if (typeof raw.lockedEffortLevel === "string" && PERSISTED_EFFORTS.has(raw.lockedEffortLevel)) settings.lockedEffortLevel = raw.lockedEffortLevel as PersistedEffort
   if (typeof raw.effortLevel === "string" && PERSISTED_EFFORTS.has(raw.effortLevel)) settings.effortLevel = raw.effortLevel as PersistedEffort
   if (typeof raw.maxEffortLevel === "string" && (PERSISTED_EFFORTS.has(raw.maxEffortLevel) || raw.maxEffortLevel === "max")) settings.maxEffortLevel = raw.maxEffortLevel as PersistedEffort | "max"
   if (raw.modelSettings !== undefined) settings.modelSettings = pickModelSettings(raw.modelSettings)
@@ -123,8 +135,10 @@ export function pickComposerRuntimeSettings(value: unknown): { layers: ComposerS
   if (!raw || !objectValue(raw.effective) || !Array.isArray(raw.sources) || !applied) return null
   const layers: ComposerSettingsLayer[] = raw.sources.flatMap((value) => {
     const row = objectValue(value)
-    if (!row || typeof row.source !== "string" || !Object.hasOwn(SETTINGS_PRIORITY, row.source)) return []
-    return [{ source: row.source as ComposerSettingsScope, settings: pickComposerSettings(row.settings) }]
+    if (!row) return []
+    const source = row.source === "managedSettings" ? "policySettings" : row.source
+    if (typeof source !== "string" || !Object.hasOwn(SETTINGS_PRIORITY, source)) return []
+    return [{ source: source as ComposerSettingsScope, settings: pickComposerSettings(row.settings) }]
   })
   const actual: ComposerRuntimeConfig = {}
   if (typeof applied.model === "string") actual.model = sanitizeComposerModel(applied.model)
@@ -136,23 +150,27 @@ export function pickComposerRuntimeSettings(value: unknown): { layers: ComposerS
 /** Canonical mappings must come from the CLI/provider owner; never guess an alias generation. */
 export function composerModelKey(model: string, canonicalModels?: Readonly<Record<string, string>>): string {
   const selected = sanitizeComposerModel(model)
-  return canonicalModels?.[selected] ?? selected.replace(/\[1m\]$/i, "")
+  const base = selected.replace(/\[1m\]$/i, "")
+  return canonicalModels?.[selected] ?? canonicalModels?.[base] ?? base
 }
 
 export function resolveComposerModelDefaults(
   defaults: ComposerPrefs,
   model: string,
-  options: { canonicalModels?: Readonly<Record<string, string>>; legacyUserEffortApplies?: boolean } = {}
-): { effort: string; autoCompactWindow?: AutoCompactWindow; scope?: ComposerSettingsScope; maxEffortLevel?: string } {
-  const key = composerModelKey(model || defaults.model, options.canonicalModels)
-  const layers = [...(defaults.settingsSources ?? [])].sort((a, b) => SETTINGS_PRIORITY[b.source] - SETTINGS_PRIORITY[a.source])
+  options: { canonicalModels?: Readonly<Record<string, string>>; legacyUserEffortApplies?: boolean } & Pick<ComposerRuntimeConfig, "flagSettings" | "policySettings"> = {}
+): { effort: string; autoCompactWindow?: AutoCompactWindow; scope?: ComposerSettingsScope; maxEffortLevel?: string; lockedEffortLevel?: PersistedEffort } {
+  const key = composerModelKey(model || (options.canonicalModels?.[""] ? "" : defaults.model), options.canonicalModels)
+  // File-only refreshes do not include the running CLI's managed policy.
+  const layers = (defaults.settingsSources ?? []).filter((layer) => !options.policySettings || layer.source !== "policySettings")
+  if (options.policySettings) layers.push({ source: "policySettings", settings: options.policySettings })
+  layers.sort((a, b) => SETTINGS_PRIORITY[b.source] - SETTINGS_PRIORITY[a.source])
   let effort = defaults.modelSettings?.[key]?.effortLevel ?? ""
   let window = defaults.modelSettings?.[key]?.autoCompactWindow
   let scope: ComposerSettingsScope | undefined
   let foundEffort = false
   let foundWindow = false
-  let maxEffortLevel: string | undefined
-  const rank = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 }
+  let maxEffortLevel = options.flagSettings?.modelSettings?.[key]?.maxEffortLevel ?? options.flagSettings?.maxEffortLevel
+  let lockedEffortLevel: PersistedEffort | undefined
   for (const layer of layers) {
     const own = layer.settings.modelSettings?.[key]
     const topApplies = layer.source !== "userSettings" || options.legacyUserEffortApplies === true
@@ -161,26 +179,34 @@ export function resolveComposerModelDefaults(
     const ownWindow = own?.autoCompactWindow ?? layer.settings.autoCompactWindow
     if (!foundWindow && ownWindow !== undefined) { window = ownWindow; foundWindow = true }
     const cap = own?.maxEffortLevel ?? layer.settings.maxEffortLevel
-    if (cap && (!maxEffortLevel || rank[cap] < rank[maxEffortLevel as keyof typeof rank])) maxEffortLevel = cap
+    if (cap && (!maxEffortLevel || KNOWN_EFFORT_RANK[cap] < KNOWN_EFFORT_RANK[maxEffortLevel])) maxEffortLevel = cap
+    if (layer.source === "policySettings") lockedEffortLevel = layer.settings.lockedEffortLevel
   }
   // A legacy default with no scoped metadata may only apply to its own model.
   if (!layers.length && !effort && model === defaults.model && defaults.effort !== "max" && defaults.effort !== "ultracode") effort = defaults.effort
-  return { effort, ...(window !== undefined ? { autoCompactWindow: window } : {}), ...(scope ? { scope } : {}), ...(maxEffortLevel ? { maxEffortLevel } : {}) }
+  return { effort, ...(window !== undefined ? { autoCompactWindow: window } : {}), ...(scope ? { scope } : {}), ...(maxEffortLevel ? { maxEffortLevel } : {}), ...(lockedEffortLevel ? { lockedEffortLevel } : {}) }
 }
 
 export function selectComposerModel(current: ComposerPrefs, model: string, defaults: ComposerPrefs = EMPTY_COMPOSER_PREFS, canonicalModels?: Readonly<Record<string, string>>): ComposerPrefs {
   const selected = sanitizeComposerModel(model)
+  if (selected === current.model) return current
   const values = resolveComposerModelDefaults(defaults, selected, { canonicalModels })
   const modelEfforts = { ...current.modelEfforts, [current.model]: current.effort }
   const windows = { ...current.modelAutoCompactWindows, ...(current.autoCompactWindow !== undefined ? { [current.model]: current.autoCompactWindow } : {}) }
   return { ...current, model: selected, effort: modelEfforts[selected] ?? values.effort, modelEfforts, autoCompactWindow: windows[selected] ?? values.autoCompactWindow, ...(Object.keys(windows).length ? { modelAutoCompactWindows: windows } : {}) }
 }
 
-export function patchComposerPrefs(current: ComposerPrefs, patch: Partial<ComposerPrefs>, defaults: ComposerPrefs = EMPTY_COMPOSER_PREFS, canonicalModels?: Readonly<Record<string, string>>): ComposerPrefs {
+export function patchComposerPrefs(
+  current: ComposerPrefs, patch: Partial<ComposerPrefs>, defaults: ComposerPrefs = EMPTY_COMPOSER_PREFS,
+  canonicalModels?: Readonly<Record<string, string>>, capabilities?: Readonly<Record<string, ComposerModelCapabilities>>
+): ComposerPrefs {
   const next = patch.model !== undefined && patch.model !== current.model ? selectComposerModel(current, patch.model, defaults, canonicalModels) : { ...current }
   Object.assign(next, patch)
-  if (patch.effort !== undefined) next.modelEfforts = { ...current.modelEfforts, ...patch.modelEfforts, [next.model]: patch.effort }
-  if (patch.autoCompactWindow !== undefined) next.modelAutoCompactWindows = { ...current.modelAutoCompactWindows, ...patch.modelAutoCompactWindows, [next.model]: patch.autoCompactWindow }
+  const capability = capabilities?.[next.model]
+  if (patch.model !== undefined && patch.effort === undefined && next.effort && capability
+    && !effortLevelsForModel([next.effort], capability).includes(next.effort)) next.effort = ""
+  if (patch.effort !== undefined || patch.model !== undefined) next.modelEfforts = { ...next.modelEfforts, [next.model]: next.effort }
+  if (patch.autoCompactWindow !== undefined) next.modelAutoCompactWindows = { ...next.modelAutoCompactWindows, [next.model]: patch.autoCompactWindow }
   return next
 }
 
@@ -286,18 +312,9 @@ export async function loadGlobalDefault(cwd?: string, runtimeSettings?: unknown)
  */
 export async function syncEffortToGlobal(effort: string, canonicalModel?: string): Promise<boolean> {
   if (!PERSISTED_EFFORTS.has(effort) || !canonicalModel || !/^claude-[^\s]+$/.test(canonicalModel) || sanitizeComposerModel(canonicalModel) !== canonicalModel || /[\0\r\n]/.test(canonicalModel)) return false
-  try {
-    const raw = await readClaudeSettings("global")
-    const next = { ...((raw ?? {}) as Record<string, unknown>) }
-    const modelSettings = { ...(objectValue(next.modelSettings) ?? {}) }
-    modelSettings[canonicalModel] = { ...(objectValue(modelSettings[canonicalModel]) ?? {}), effortLevel: effort }
-    next.modelSettings = modelSettings
-    await writeClaudeSettings("global", next)
-    emitSettingsBus("composerPrefs")
-    return true
-  } catch {
-    return false
-  }
+  await patchClaudeSettings("global", { modelSettings: { [canonicalModel]: { effortLevel: effort } } })
+  emitSettingsBus("composerPrefs")
+  return true
 }
 
 /**
@@ -349,7 +366,7 @@ export function pickComposerFromSidecar(
   const obj = composer as Record<string, unknown>
   // 已污染的 sidecar（model=<synthetic>）读回时净化为 ""，下次写回即自愈
   const prefs = normalizeStoredComposerPrefs(obj)
-  if (!prefs.model && !prefs.effort && prefs.ultracode === undefined && prefs.enableWorkflows === undefined && prefs.fastMode === undefined && prefs.autoCompactWindow === undefined && !prefs.modelEfforts && !prefs.modelSettings) return null
+  if (!prefs.model && !prefs.effort && prefs.ultracode === undefined && prefs.enableWorkflows === undefined && prefs.fastMode === undefined && prefs.autoCompactWindow === undefined && !prefs.modelEfforts && !prefs.modelAutoCompactWindows && !prefs.modelSettings) return null
   return prefs
 }
 
@@ -358,7 +375,14 @@ export function mergeComposerPrefs(
   override: ComposerPrefs | null
 ): ComposerPrefs | null {
   if (!base && !override) return null
-  const next: ComposerPrefs = { ...base, ...override, model: override?.model || base?.model || "", effort: override?.effort || base?.effort || "" }
+  // A saved picker selection may explicitly restore Default or Auto. Legacy
+  // partial records have no per-model entry and still inherit missing fields.
+  const explicit = override?.modelEfforts && Object.hasOwn(override.modelEfforts, override.model)
+  const next: ComposerPrefs = {
+    ...base, ...override,
+    model: explicit ? override.model : override?.model || base?.model || "",
+    effort: explicit ? override.effort : override?.effort || base?.effort || ""
+  }
   if (base?.modelEfforts || override?.modelEfforts) next.modelEfforts = { ...base?.modelEfforts, ...override?.modelEfforts }
   if (base?.modelSettings || override?.modelSettings) next.modelSettings = { ...base?.modelSettings, ...override?.modelSettings }
   if (base?.modelAutoCompactWindows || override?.modelAutoCompactWindows) next.modelAutoCompactWindows = { ...base?.modelAutoCompactWindows, ...override?.modelAutoCompactWindows }
@@ -386,7 +410,6 @@ function normalizeEffort(value: string): EffortLevel {
   if (!compact || compact === "auto" || compact === "default") return ""
   if (compact === "extrahigh") return "xhigh"
   if (compact === "maximum") return "max"
-  // 其余原样透传（接受 claude --help 动态档位与未来 sentinel，如 ultracode）
   return value.trim().toLowerCase()
 }
 
@@ -404,7 +427,8 @@ function messageTextBlocks(ev: ClaudeEvent): string[] {
 }
 
 export function composerPrefsPatchFromCommandEvent(
-  ev: ClaudeEvent
+  ev: ClaudeEvent,
+  effortLevels: readonly string[] = BUILTIN_EFFORT_LEVELS
 ): Partial<ComposerPrefs> | null {
   if (ev.type !== "user") return null
   // Only a known local slash input or a CLI-origin envelope may change preferences.
@@ -418,10 +442,14 @@ export function composerPrefsPatchFromCommandEvent(
     if (!commandName) continue
     const command = commandName.trim().replace(/^\//, "").toLowerCase()
     const args = authored?.[2] ?? (authored ? "" : readSimpleTag(text, "command-args")) ?? ""
+    if (!args.trim()) return null
     if (command === "effort") {
       const ultra = /^ultracode(?:\s+(on|off))?$/i.exec(args.trim())
       if (ultra) return { ultracode: ultra[1] !== "off" }
-      return { effort: normalizeEffort(args) }
+      const value = args.trim().toLowerCase()
+      if (value === "auto") return { effort: "" }
+      const effort = authored ? value : normalizeEffort(value)
+      return effortLevels.includes(effort) ? { effort } : null
     }
     if (command === "fast" && /^(on|off)$/i.test(args.trim())) return { fastMode: args.trim().toLowerCase() === "on" }
     if (command === "autocompact") {
@@ -434,13 +462,35 @@ export function composerPrefsPatchFromCommandEvent(
       // 防御性净化：哨兵形态（如 <synthetic>）等价于 default/auto，归为 ""
       const modelArg = sanitizeComposerModel(args)
       const model =
-        !modelArg || ["default", "auto"].includes(modelArg.toLowerCase())
+        !modelArg || modelArg.toLowerCase() === "default" || (!authored && modelArg.toLowerCase() === "auto")
           ? ""
           : modelArg
       return { model }
     }
   }
   return null
+}
+
+/** Local commands can return success even when a policy or account rejected the change. */
+export function commandSelectionAccepted(
+  patch: Partial<ComposerPrefs>,
+  applied: ComposerRuntimeConfig,
+  previousModel: string | undefined,
+  canonicalModels: Readonly<Record<string, string>>
+): boolean {
+  if (patch.model !== undefined) {
+    const model = applied.model
+    if (!model) return false
+    const expected = composerModelKey(patch.model, canonicalModels)
+    return model === expected || (!canonicalModels[patch.model] && !!previousModel && model !== previousModel)
+  }
+  if (patch.effort) return patch.effort === applied.effort
+  if (patch.ultracode !== undefined) return (applied.ultracodeRequested ?? applied.ultracode) === patch.ultracode
+  if (patch.fastMode !== undefined) return patch.fastMode
+    ? applied.fastModeState === "on" || applied.fastModeState === "cooldown"
+    : applied.fastModeState === "off"
+  // "auto" has no stable resolved effort. /autocompact is absent from get_settings.
+  return true
 }
 
 export function pickComposerFromTranscript(
@@ -514,13 +564,14 @@ export function effortSource(
   current: string,
   sessionPrefs: ComposerPrefs | null,
   globalDefault: ComposerPrefs,
-  model?: string
+  model?: string,
+  canonicalModels?: Readonly<Record<string, string>>
 ): EffortSource {
   if (!current) return "auto"
   if (sessionPrefs && sessionPrefs.effort && sessionPrefs.effort === current) {
     return "session"
   }
-  if ((model === undefined ? globalDefault.effort : resolveComposerModelDefaults(globalDefault, model).effort) === current) return "default"
+  if ((model === undefined ? globalDefault.effort : resolveComposerModelDefaults(globalDefault, model, { canonicalModels }).effort) === current) return "default"
   return "session"
 }
 
@@ -542,6 +593,7 @@ export const BUILTIN_MODELS: ModelOption[] = [
   { value: "fable", label: "Fable", group: "Aliases" },
   { value: "sonnet[1m]", label: "Sonnet 1M", group: "Aliases" },
   { value: "opus[1m]", label: "Opus 1M", group: "Aliases" },
+  { value: "fable[1m]", label: "Fable 1M", group: "Aliases" },
   { value: "opusplan", label: "Opus Plan", group: "Aliases" }
 ]
 
@@ -582,13 +634,7 @@ export type EffortLevel =
   | (string & {})
 
 /** claude --help 解析失败时的内置回退档位（不含 auto） */
-export const BUILTIN_EFFORT_LEVELS: string[] = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max"
-]
+export const BUILTIN_EFFORT_LEVELS = [...PERSISTED_EFFORTS, "max"]
 
 /**
  * OpenAI 兼容路径（input_format=openai-chat-completions）的 reasoning_effort 固定清单（不含 auto）。
@@ -657,30 +703,18 @@ export function buildEffortOrder(dynamicLevels: string[]): EffortLevel[] {
   return ["", ...known, ...unknown] as EffortLevel[]
 }
 
-export interface EffortCapabilities {
-  available: EffortLevel[]
-  defaultEffort: EffortLevel
-}
-
-/**
- * CLI per-model metadata outranks legacy name fallbacks. Null without explicit
- * supportsEffort:false is conservative/unknown for older Haiku, not certification.
- */
+/** Use advertised capabilities when present, including for newer Haiku models. */
 export function effortLevelsForModel(
-  model: string,
   availableLevels: EffortLevel[],
-  capability?: ComposerModelCapabilities
-): EffortCapabilities | null {
-  if (capability?.supportsEffort === false) return null
-  if (capability?.supportedEffortLevels !== undefined) {
-    const levels = capability.supportedEffortLevels.length
-      ? buildEffortOrder([...capability.supportedEffortLevels]) : [""] as EffortLevel[]
-    return { available: levels, defaultEffort: "" }
-  }
-  if (capability?.supportsEffort === true) return { available: availableLevels, defaultEffort: "" }
-  const m = (model || "").trim().toLowerCase()
-  if (m.includes("haiku") || m.startsWith("claude-haiku")) return null
-  return { available: availableLevels, defaultEffort: "" }
+  capability?: ComposerModelCapabilities,
+  maxEffortLevel?: string
+): EffortLevel[] {
+  if (capability?.supportsEffort === false) return []
+  const levels = capability?.supportedEffortLevels
+  const available = levels === undefined ? availableLevels : levels.length ? buildEffortOrder([...levels]) : [""]
+  return maxEffortLevel
+    ? available.filter((level) => !level || KNOWN_EFFORT_RANK[level] <= KNOWN_EFFORT_RANK[maxEffortLevel])
+    : available
 }
 
 export function modelDisplayLabel(model: string): string {

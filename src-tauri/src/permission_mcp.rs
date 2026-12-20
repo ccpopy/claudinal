@@ -389,7 +389,10 @@ async fn resolve_permission(arguments: Value) -> Result<Value> {
             obj.insert("cwd".into(), json!(cwd));
         }
         let endpoint = format!("{}/permission-request", url.trim_end_matches('/'));
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| Error::Other(format!("permission bridge client: {e}")))?
             .post(endpoint)
             .bearer_auth(token)
             .json(&body)
@@ -411,10 +414,13 @@ async fn resolve_permission(arguments: Value) -> Result<Value> {
 
     let decision = permission_mcp_default_decision();
     if decision == "allow" {
-        Ok(json!({ "behavior": "allow", "updatedInput": input }))
+        Ok(
+            json!({ "behavior": "allow", "updatedInput": input, "decisionClassification": "config" }),
+        )
     } else {
         Ok(json!({
             "behavior": "deny",
+            "decisionClassification": "config",
             "message": "Permission denied by Claudinal MCP permission server."
         }))
     }

@@ -19,18 +19,19 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
-import { Switch } from "@/components/ui/switch"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 import {
   keychainAvailable,
   readClaudeSettings,
   testProxyConnection,
-  writeClaudeSettings
+  patchClaudeSettings
 } from "@/lib/ipc"
 import {
   describeProxy,
   formatProxyUrl,
   loadProxyAsync,
+  saveProxy,
   saveProxyAsync,
   DEFAULT_PROXY,
   type ProxyConfig,
@@ -39,7 +40,6 @@ import {
 import { subscribeSettingsBus } from "@/lib/settingsBus"
 import {
   SettingsCard,
-  SettingsCardTitle,
   SettingsSection,
   SettingsSectionBody,
   SettingsSectionFooter,
@@ -118,6 +118,7 @@ export function Network() {
   const [kcOk, setKcOk] = useState<boolean | null>(null)
   const [secretStored, setSecretStored] = useState<SecretStorage>("unknown")
   const dirtyRef = useRef(dirty)
+  const [passwordEdited, setPasswordEdited] = useState(false)
 
   useEffect(() => {
     dirtyRef.current = dirty
@@ -129,8 +130,8 @@ export function Network() {
       const s = await readClaudeSettings("global")
       const env = ((s as { env?: Record<string, string> } | null)?.env) ?? {}
       setConflicts(collectConflicts(env))
-    } catch {
-      setConflicts([])
+    } catch (error) {
+      toast.error(`读取代理变量失败：${String(error)}`)
     } finally {
       setConflictsLoading(false)
     }
@@ -187,6 +188,8 @@ export function Network() {
   }, [])
 
   const update = (patch: Partial<ProxyConfig>) => {
+    if (patch.password !== undefined) setPasswordEdited(true)
+    setTest({ kind: "idle" })
     setConfig((c) => ({ ...c, ...patch }))
     setDirty(true)
   }
@@ -198,21 +201,14 @@ export function Network() {
       const raw = (await readClaudeSettings("global")) as
         | (Record<string, unknown> & { env?: Record<string, string> })
         | null
-      const next = { ...(raw ?? {}) }
-      const env = { ...((raw?.env as Record<string, string> | undefined) ?? {}) }
-      let removed = 0
-      for (const key of CONFLICT_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(env, key)) {
-          delete env[key]
-          removed += 1
-        }
-      }
-      if (removed === 0) {
-        toast.info("settings.json 中已没有冲突的代理变量")
+      const keys = conflicts.filter(({ key, value }) => raw?.env?.[key] === value).map(({ key }) => key)
+      const removed = keys.length
+      if (removed !== conflicts.length) {
+        toast.info("代理变量已变化，请核对后再清理")
+        await refreshConflicts()
         return
       }
-      next.env = env
-      await writeClaudeSettings("global", next as Record<string, unknown>)
+      await patchClaudeSettings("global", { env: Object.fromEntries(keys.map((key) => [key, null])) })
       toast.success(`已从 settings.json 中移除 ${removed} 个代理变量`)
       await refreshConflicts()
     } catch (e) {
@@ -225,14 +221,17 @@ export function Network() {
   const save = async () => {
     setSaving(true)
     try {
-      const stored = await saveProxyAsync(config)
-      setSecretStored(stored)
-      setDirty(false)
-      if (stored === "localstorage") {
-        toast.warning("已保存，但密码以明文存储（钥匙串不可用）")
+      if (passwordEdited) {
+        const stored = await saveProxyAsync(config)
+        setSecretStored(stored)
+        setPasswordEdited(false)
+        if (stored === "localstorage") {
+          toast.warning("密码已保存在本机明文存储中，系统钥匙串不可用")
+        }
       } else {
-        toast.success("已保存")
+        saveProxy(config)
       }
+      setDirty(false)
     } catch (e) {
       toast.error(`保存失败: ${String(e)}`)
     } finally {
@@ -240,11 +239,9 @@ export function Network() {
     }
   }
 
-  const previewUrl =
-    config.host && config.port ? formatProxyUrl(config) : "—"
-
+  const validEndpoint = !!config.host.trim() && Number(config.port) >= 1 && Number(config.port) <= 65535
   const canTest =
-    config.enabled && !!config.host && !!config.port && test.kind !== "running"
+    config.enabled && validEndpoint && !loading && test.kind !== "running"
 
   const runTest = async () => {
     if (!canTest) return
@@ -288,18 +285,9 @@ export function Network() {
               <AlertTriangle className="size-4 text-warn shrink-0 mt-0.5" />
               <div className="min-w-0 flex-1 text-xs text-foreground/90 space-y-2">
                 <div className="font-medium">
-                  settings.json 中 env 含 {conflicts.length} 个代理相关字段，会覆盖此处配置
+                  settings.json 中的以下变量会覆盖代理设置
                 </div>
-                <div className="space-y-1">
-                  {conflicts.map((c) => (
-                    <div key={c.key} className="font-mono break-all">
-                      "{c.key}": "{c.value}"
-                    </div>
-                  ))}
-                </div>
-                <div className="text-muted-foreground">
-                  CLI 启动时会把 env 合并到进程环境，优先级高于 GUI 注入。点击下方「一键清理」会从 settings.json 中移除这些字段（仅这些 key），不影响其他 env 设置。
-                </div>
+                <div className="break-all font-mono">{conflicts.map((c) => c.key).join("、")}</div>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button
                     type="button"
@@ -332,116 +320,113 @@ export function Network() {
             </section>
           )}
           <SettingsCard>
-            <div className="flex items-center justify-between">
-              <Label htmlFor="proxy-enabled" className="text-sm">
-                启用代理
-              </Label>
-              <Switch
-                id="proxy-enabled"
-                checked={config.enabled}
-                onCheckedChange={(v) => update({ enabled: v })}
-              />
-            </div>
+            <fieldset disabled={loading || saving || test.kind === "running"} className="min-w-0 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label htmlFor="proxy-enabled" className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    id="proxy-enabled"
+                    checked={config.enabled}
+                    onCheckedChange={(v) => update({ enabled: v === true })}
+                  />
+                  启用代理
+                </Label>
+                {config.enabled && <span className="break-all font-mono text-xs text-muted-foreground">{describeProxy(config)}</span>}
+              </div>
 
-            <Separator />
+              <Separator />
 
-            <Row label="协议">
-              <Select
-                value={config.protocol}
-                onChange={(e) =>
-                  update({ protocol: e.target.value as ProxyProtocol })
-                }
-                disabled={!config.enabled}
-                options={PROTOCOL_OPTIONS}
-                className="font-mono"
-                triggerClassName="max-w-[260px]"
-              />
-            </Row>
+              <Row label="协议">
+                <Select
+                  aria-label="协议"
+                  value={config.protocol}
+                  onChange={(e) =>
+                    update({ protocol: e.target.value as ProxyProtocol })
+                  }
+                  disabled={!config.enabled}
+                  options={PROTOCOL_OPTIONS}
+                  className="font-mono"
+                  triggerClassName="max-w-[260px]"
+                />
+              </Row>
 
-            <Row label="主机">
-              <Input
-                value={config.host}
-                onChange={(e) => update({ host: e.target.value })}
-                placeholder="127.0.0.1"
-                disabled={!config.enabled}
-                className="font-mono text-xs flex-1"
-              />
-            </Row>
-
-            <Row label="端口">
-              <Input
-                value={config.port}
-                onChange={(e) =>
-                  update({ port: e.target.value.replace(/\D/g, "") })
-                }
-                placeholder="7890"
-                disabled={!config.enabled}
-                className="font-mono text-xs w-32"
-                inputMode="numeric"
-              />
-            </Row>
-
-            <Separator />
-
-            <Row label="用户名">
-              <Input
-                value={config.username}
-                onChange={(e) => update({ username: e.target.value })}
-                disabled={!config.enabled}
-                className="font-mono text-xs flex-1"
-                autoComplete="off"
-              />
-            </Row>
-
-            <Row label="密码" align="input">
-              <div className="flex flex-1 flex-col gap-1.5">
+              <Row label="主机">
                 <Input
-                  type="password"
-                  value={config.password}
-                  onChange={(e) => update({ password: e.target.value })}
-                  disabled={!config.enabled || loading}
-                  className="font-mono text-xs"
-                  placeholder={loading ? "正在从钥匙串读取…" : ""}
+                  aria-label="主机"
+                  value={config.host}
+                  onChange={(e) => update({ host: e.target.value })}
+                  placeholder="127.0.0.1"
+                  disabled={!config.enabled}
+                  className="font-mono text-xs flex-1"
+                />
+              </Row>
+
+              <Row label="端口">
+                <Input
+                  aria-label="端口"
+                  value={config.port}
+                  onChange={(e) =>
+                    update({ port: e.target.value.replace(/\D/g, "") })
+                  }
+                  placeholder="7890"
+                  disabled={!config.enabled}
+                  className="font-mono text-xs w-32"
+                  inputMode="numeric"
+                />
+              </Row>
+
+              <Separator />
+
+              <Row label="用户名">
+                <Input
+                  aria-label="用户名"
+                  value={config.username}
+                  onChange={(e) => update({ username: e.target.value })}
+                  disabled={!config.enabled}
+                  className="font-mono text-xs flex-1"
                   autoComplete="off"
                 />
-                {!loading && (
-                  <SecretBadge stored={secretStored} kcOk={kcOk} hasPwd={!!config.password} />
-                )}
+              </Row>
+
+              <Row label="密码" align="input">
+                <div className="flex flex-1 flex-col gap-1.5">
+                  <Input
+                    type="password"
+                    aria-label="密码"
+                    value={config.password}
+                    onChange={(e) => update({ password: e.target.value })}
+                    disabled={!config.enabled || loading}
+                    className="font-mono text-xs"
+                    placeholder={loading ? "正在从钥匙串读取…" : ""}
+                    autoComplete="off"
+                  />
+                  {!loading && !passwordEdited && (
+                    <SecretBadge stored={secretStored} kcOk={kcOk} hasPwd={!!config.password} />
+                  )}
+                </div>
+              </Row>
+
+              <Separator />
+
+              <div className="space-y-2">
+                <Label className="text-xs">不走代理（NO_PROXY）</Label>
+                <Textarea
+                  aria-label="不走代理"
+                  value={config.noProxy}
+                  onChange={(e) => update({ noProxy: e.target.value })}
+                  placeholder={DEFAULT_PROXY.noProxy}
+                  disabled={!config.enabled}
+                  rows={2}
+                  className="font-mono text-xs"
+                />
               </div>
-            </Row>
-
-            <Separator />
-
-            <div className="space-y-2">
-              <Label className="text-xs">不走代理（NO_PROXY）</Label>
-              <Textarea
-                value={config.noProxy}
-                onChange={(e) => update({ noProxy: e.target.value })}
-                placeholder={DEFAULT_PROXY.noProxy}
-                disabled={!config.enabled}
-                rows={2}
-                className="font-mono text-xs"
-              />
-            </div>
+              {config.enabled && !validEndpoint && <p className="text-xs text-warn">请填写主机和 1–65535 的端口。</p>}
+            </fieldset>
           </SettingsCard>
-
-          <section className="rounded-lg border bg-muted/40 p-5 space-y-2">
-            <SettingsCardTitle>当前预览</SettingsCardTitle>
-            <div className="font-mono text-sm break-all">
-              {config.enabled ? previewUrl : "未启用"}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              状态：{describeProxy(config)}
-            </div>
-          </section>
 
           <SettingsCard className="space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <Label className="text-sm">测试连接</Label>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  通过代理测试目标 URL 的连通性，仅检测，不修改任何设置。
-                </p>
               </div>
               <Button
                 size="sm"
@@ -454,14 +439,15 @@ export function Network() {
                 ) : (
                   <PlugZap className="size-3.5" />
                 )}
-                测试
+                {test.kind === "running" ? "测试中…" : "测试"}
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Label className="text-xs text-muted-foreground">目标</Label>
               <Select
+                aria-label="测试目标"
                 value={target}
-                onChange={(e) => setTarget(e.target.value)}
+                onChange={(e) => { setTarget(e.target.value); setTest({ kind: "idle" }) }}
                 options={TEST_TARGETS}
                 disabled={test.kind === "running"}
                 triggerClassName="max-w-[260px]"
@@ -495,9 +481,9 @@ export function Network() {
       </SettingsSectionBody>
 
       <SettingsSectionFooter>
-        <Button onClick={save} disabled={!dirty || saving || loading}>
+        <Button onClick={save} disabled={!dirty || saving || loading || (config.enabled && !validEndpoint)}>
           {saving ? <Loader2 className="animate-spin" /> : <Save />}
-          保存
+          {saving ? "保存中…" : "保存代理"}
         </Button>
         {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
       </SettingsSectionFooter>
@@ -513,7 +499,7 @@ export function Network() {
             <span className="mt-2 block space-y-0.5 font-mono text-[12px] text-foreground/85">
               {conflicts.map((c) => (
                 <span key={c.key} className="block break-all">
-                  {c.key} = "{c.value}"
+                  {c.key}
                 </span>
               ))}
             </span>

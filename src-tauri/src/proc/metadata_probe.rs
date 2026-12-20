@@ -614,10 +614,13 @@ mod tests {
         let scratch = Scratch::new().unwrap();
         let root = scratch.0.clone();
         let cmd = fake_command(mode, &scratch);
-        (
-            execute(cmd, scratch, Duration::from_millis(600)).await,
-            root,
-        )
+        // Only the deliberately hung fixture needs a shorter deadline.
+        let timeout = if mode == "hang" {
+            Duration::from_millis(600)
+        } else {
+            DEADLINE
+        };
+        (execute(cmd, scratch, timeout).await, root)
     }
 
     #[tokio::test]

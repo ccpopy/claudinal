@@ -71,7 +71,14 @@ export function MessageCard({
   if (entry.kind === "system_init") return <SystemInitView e={entry} />
   if (entry.kind === "activity") return <BlockView role="assistant" block={{ type: "activity", activity: entry }} cwd={cwd} />
   if (entry.kind === "skill_load") return <BlockView role="assistant" block={{ type: "skill_load", skill: entry }} cwd={cwd} />
-  if (entry.kind === "system_status") return entry.status.startsWith("CLI 正在恢复") ? <SimpleRow label="连接恢复中" content={entry.status} /> : null
+  if (entry.kind === "system_status") {
+    if (!entry.severity) return null
+    const warning = entry.severity === "warning"
+    return <div role={warning ? "alert" : "status"} className={cn("flex items-center gap-2 break-words text-xs", warning ? "text-warn" : "text-muted-foreground")}>
+      {warning && <AlertTriangle className="size-3.5 shrink-0" />}
+      {entry.status}
+    </div>
+  }
   if (entry.kind === "result") return <ResultView e={entry} onOpenPermissions={onOpenPermissions} />
   if (entry.kind === "rate_limit") return null
   if (entry.kind === "hook") return <HookEventView e={entry} />
@@ -171,7 +178,9 @@ function UserMessageView({ msg, cwd, slashCommands, onRetry, submissionActions, 
   const body = command ? command.arguments : text
   const guide = msg.delivery === "guide"
   const delivery = msg.deliveryState
-  const status = delivery ? DELIVERY_STATUS[delivery] : null
+  const guideStatus = guide && (text || (!images.length && !others.length)) && delivery
+    ? GUIDE_STATUS[delivery] : undefined
+  const status = delivery && !guideStatus ? DELIVERY_STATUS[delivery] : null
   const footer = hasSubmissionFooter(msg, submissionActions)
   return <div className="group/msg flex min-w-0 flex-col items-end gap-1.5">
     {others.length > 0 && <div className="flex max-w-[85%] flex-wrap justify-end gap-2 [&>*]:max-w-full">
@@ -186,6 +195,7 @@ function UserMessageView({ msg, cwd, slashCommands, onRetry, submissionActions, 
     )}>
       {guide && <div className="mb-1 flex items-center gap-1 text-xs font-medium text-primary">
         <CornerDownRight className="size-3.5" aria-hidden />引导
+        {guideStatus && <span role="status" className="ml-1 font-normal text-muted-foreground">{guideStatus}</span>}
       </div>}
       <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
         {command && <CommandChip command={command.rawToken} className={cn("-my-0.5", body && "mr-1.5")} />}
@@ -199,7 +209,7 @@ function UserMessageView({ msg, cwd, slashCommands, onRetry, submissionActions, 
       ? <SubmissionFooter message={msg} actions={submissionActions} />
       : status && (delivery !== "preparing" || showPendingLabel) && <p role="status" className={cn("flex items-center gap-1 px-1 text-[12px]", status.tone === "error" ? "text-destructive" : "text-muted-foreground")}>
         <status.icon className={cn("size-3 shrink-0", status.spin && "animate-spin")} aria-hidden />
-        {guide && delivery === "awaiting_ack" ? "引导已提交，等待 CLI 读取" : deliveryLabel[delivery!]}
+        {deliveryLabel[delivery!]}
       </p>}
     <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 group-has-[:focus-visible]/msg:opacity-100">
       <MessageTime ts={msg.ts} />
@@ -214,6 +224,12 @@ function UserMessageView({ msg, cwd, slashCommands, onRetry, submissionActions, 
 }
 
 /** 已确认 / 已响应属于正常态，不展示；其余状态给出图标与语气。 */
+const GUIDE_STATUS: Partial<Record<DeliveryState, string>> = {
+  writing: "正在发送",
+  awaiting_ack: "等待读取",
+  acknowledged: "已接收"
+}
+
 const DELIVERY_STATUS: Partial<Record<DeliveryState, { icon: LucideIcon; tone: "muted" | "error"; spin?: boolean }>> = {
   preparing: { icon: Clock, tone: "muted" },
   needs_confirmation: { icon: Info, tone: "muted" },
@@ -385,9 +401,9 @@ function ResultView({ e, onOpenPermissions }: { onOpenPermissions?: () => void; 
         ) : (
           <CheckCircle2 className="size-3.5" />
         )}
-        <span>
+        <span title={failed && e.subtype !== "success" ? e.subtype : undefined}>
           {failed
-            ? "失败"
+            ? "执行失败"
             : truncated
               ? "已截断"
               : interrupted
@@ -397,14 +413,11 @@ function ResultView({ e, onOpenPermissions }: { onOpenPermissions?: () => void; 
                   : background
                     ? "后台响应结束"
                     : "本轮完成"}
-          {failed && e.subtype && e.subtype !== "success"
-            ? ` ${e.subtype}`
-            : ""}
         </span>
-        {typeof e.totalCostUsd === "number" && (
-          <span className="inline-flex items-center gap-1">
+        {typeof e.turnCostUsd === "number" && (
+          <span className="inline-flex items-center gap-1" title="本轮估算费用（美元）">
             <DollarSign className="size-3" />
-            {e.totalCostUsd.toFixed(4)}
+            {e.turnCostUsd.toFixed(4)}
           </span>
         )}
         {typeof e.durationMs === "number" && (

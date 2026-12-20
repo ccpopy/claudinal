@@ -804,7 +804,11 @@ fn review_git(
     limit: usize,
 ) -> std::result::Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args(args);
+    // Background snapshots must not take an optional index lock during a merge.
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(args);
     let (code, bytes, truncated) = command_output(&mut cmd, control, limit)?;
     if truncated {
         Err("Git 审查达到时间或字节预算".into())

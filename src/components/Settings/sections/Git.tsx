@@ -15,7 +15,7 @@ import {
   readClaudeMd,
   readClaudeSettings,
   writeClaudeMd,
-  writeClaudeSettings
+  patchClaudeSettings
 } from "@/lib/ipc"
 import { buildProxyEnv, loadProxyAsync } from "@/lib/proxy"
 import {
@@ -24,31 +24,10 @@ import {
   SettingsSectionHeader
 } from "./layout"
 
-interface AttributionSettings {
-  commit: string
-  pr: string
-}
-
-// settings.json 的 Git 字段（Claude Code 文档：https://code.claude.com/docs/en/settings）
 interface GitSettings {
-  attribution: AttributionSettings
+  attribution: boolean | "custom"
   includeGitInstructions: boolean
-  prUrlTemplate?: string
-}
-
-const EMPTY_ATTRIBUTION: AttributionSettings = {
-  commit: "",
-  pr: ""
-}
-const DEFAULT_GIT_SETTINGS: GitSettings = {
-  attribution: EMPTY_ATTRIBUTION,
-  includeGitInstructions: false
-}
-const CLAUDE_ATTRIBUTION = "Generated with [Claude Code](https://claude.com/claude-code)"
-const CLAUDE_CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
-const DEFAULT_ATTRIBUTION: AttributionSettings = {
-  commit: `${CLAUDE_ATTRIBUTION}\n\n${CLAUDE_CO_AUTHOR}`,
-  pr: CLAUDE_ATTRIBUTION
+  prUrlTemplate: string
 }
 
 // 提交 / PR 指令：仅本地 store + 显式同步到 CLAUDE.md 的哨兵区段
@@ -77,14 +56,6 @@ function loadInstructions(): GitInstructions {
   }
 }
 
-function saveInstructions(v: GitInstructions) {
-  try {
-    localStorage.setItem(INSTR_KEY, JSON.stringify(v))
-  } catch {
-    // ignore
-  }
-}
-
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
@@ -106,34 +77,34 @@ function replaceSentinelBlock(
   return (head ? head + "\n\n" : "") + block + "\n"
 }
 
-function readAttribution(value: unknown): AttributionSettings {
-  if (value === undefined) return { ...EMPTY_ATTRIBUTION }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("settings.json 中 attribution 必须是对象：{ commit, pr }")
-  }
-  const obj = value as Record<string, unknown>
-  if (
-    (obj.commit !== undefined && typeof obj.commit !== "string") ||
-    (obj.pr !== undefined && typeof obj.pr !== "string")
-  ) {
-    throw new Error("settings.json 中 attribution.commit 和 attribution.pr 必须是字符串")
+function readGitSettings(data: Record<string, unknown>): GitSettings {
+  const value = data.attribution
+  let attribution: GitSettings["attribution"] = data.includeCoAuthoredBy !== false
+  if (typeof value === "boolean") attribution = value
+  else if (value !== undefined) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("attribution 应为布尔值或署名配置")
+    }
+    const { commit, pr } = value as Record<string, unknown>
+    if ((commit !== undefined && typeof commit !== "string") || (pr !== undefined && typeof pr !== "string")) {
+      throw new Error("attribution.commit 和 attribution.pr 必须是字符串")
+    }
+    // A switch cannot round-trip custom text or different commit/PR policies.
+    attribution = commit === "" && pr === "" ? false
+      : commit === undefined && pr === undefined ? true : "custom"
   }
   return {
-    commit: obj.commit ?? "",
-    pr: obj.pr ?? ""
+    attribution,
+    includeGitInstructions: data.includeGitInstructions !== false,
+    prUrlTemplate: typeof data.prUrlTemplate === "string" ? data.prUrlTemplate : ""
   }
-}
-
-function hasAttribution(attribution: AttributionSettings): boolean {
-  return Boolean(attribution.commit.trim() || attribution.pr.trim())
 }
 
 export function Git() {
-  const [raw, setRaw] = useState<Record<string, unknown>>({})
-  const [cur, setCur] = useState<GitSettings>(DEFAULT_GIT_SETTINGS)
+  const [cur, setCur] = useState<GitSettings | null>(null)
   const [filePath, setFilePath] = useState("")
-  const [loading, setLoading] = useState(false)
-  const [dirty, setDirty] = useState(false)
+  const [loadError, setLoadError] = useState("")
+  const [template, setTemplate] = useState("")
   const [saving, setSaving] = useState(false)
   const [gh, setGh] = useState<GithubCliStatus | null>(null)
   const [ghLoading, setGhLoading] = useState(false)
@@ -143,32 +114,17 @@ export function Git() {
   )
   const [commitDirty, setCommitDirty] = useState(false)
   const [prDirty, setPrDirty] = useState(false)
-  const [syncingCommit, setSyncingCommit] = useState(false)
-  const [syncingPr, setSyncingPr] = useState(false)
+  const [syncing, setSyncing] = useState(false)
 
   const load = useCallback(async () => {
-    setLoading(true)
+    setLoadError("")
     try {
-      const path = await claudeSettingsPath("global")
-      setFilePath(path)
-      const data = ((await readClaudeSettings("global")) ?? {}) as Record<
-        string,
-        unknown
-      >
-      setRaw(data)
-      const attribution = readAttribution(data.attribution)
-      const sub: GitSettings = {
-        attribution,
-        includeGitInstructions: data.includeGitInstructions === true,
-        prUrlTemplate:
-          typeof data.prUrlTemplate === "string" ? data.prUrlTemplate : undefined
-      }
-      setCur(sub)
-      setDirty(false)
+      setFilePath(await claudeSettingsPath("global"))
+      const settings = readGitSettings(await readClaudeSettings("global") ?? {})
+      setCur(settings)
+      setTemplate(settings.prUrlTemplate)
     } catch (e) {
-      toast.error(`读取失败: ${String(e)}`)
-    } finally {
-      setLoading(false)
+      setLoadError(String(e))
     }
   }, [])
 
@@ -202,30 +158,12 @@ export function Git() {
     loadGh()
   }, [load, loadGh])
 
-  const update = (patch: Partial<GitSettings>) => {
-    setCur((c) => ({ ...c, ...patch }))
-    setDirty(true)
-  }
-
-  const save = async () => {
+  const save = async (patch: Record<string, unknown>) => {
     setSaving(true)
     try {
-      const next: Record<string, unknown> = { ...raw }
-      next.attribution = {
-        commit: cur.attribution.commit,
-        pr: cur.attribution.pr
-      }
-      next.includeGitInstructions = cur.includeGitInstructions
-      delete next.includeCoAuthoredBy
-      if (cur.prUrlTemplate?.trim()) {
-        next.prUrlTemplate = cur.prUrlTemplate.trim()
-      } else {
-        delete next.prUrlTemplate
-      }
-      await writeClaudeSettings("global", next)
-      setRaw(next)
-      setDirty(false)
-      toast.success("已保存到 settings.json")
+      const saved = readGitSettings(await patchClaudeSettings("global", patch))
+      setCur(saved)
+      if ("prUrlTemplate" in patch) setTemplate(saved.prUrlTemplate)
     } catch (e) {
       toast.error(`保存失败: ${String(e)}`)
     } finally {
@@ -234,18 +172,22 @@ export function Git() {
   }
 
   const syncBlock = async (kind: "commit" | "pr") => {
-    const setBusy = kind === "commit" ? setSyncingCommit : setSyncingPr
     const setDirtyFlag = kind === "commit" ? setCommitDirty : setPrDirty
     const start = kind === "commit" ? COMMIT_SENTINEL_START : PR_SENTINEL_START
     const end = kind === "commit" ? COMMIT_SENTINEL_END : PR_SENTINEL_END
     const contents = kind === "commit" ? instructions.commit : instructions.pr
-    setBusy(true)
+    setSyncing(true)
     try {
       const body = await readClaudeMd("global")
       const next = replaceSentinelBlock(body, start, end, contents)
       await writeClaudeMd("global", next)
-      saveInstructions(instructions)
       setDirtyFlag(false)
+      try {
+        localStorage.setItem(INSTR_KEY, JSON.stringify({ ...loadInstructions(), [kind]: contents }))
+      } catch (e) {
+        toast.warning(`CLAUDE.md 已更新，但本地副本保存失败：${String(e)}`)
+        return
+      }
       toast.success(
         contents.trim()
           ? "已同步到 ~/.claude/CLAUDE.md"
@@ -254,11 +196,9 @@ export function Git() {
     } catch (e) {
       toast.error(`同步失败: ${String(e)}`)
     } finally {
-      setBusy(false)
+      setSyncing(false)
     }
   }
-
-  const attributionEnabled = hasAttribution(cur.attribution)
 
   return (
     <SettingsSection>
@@ -266,59 +206,61 @@ export function Git() {
         icon={GitBranch}
         title="Git"
         actions={
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() =>
-            filePath && openPath(filePath).catch((e) => toast.error(String(e)))
-          }
-          disabled={!filePath}
-        >
-          <ExternalLink className="size-3.5" />
-          打开 settings.json
-        </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              filePath && openPath(filePath).catch((e) => toast.error(String(e)))
+            }
+            disabled={!filePath}
+          >
+            <ExternalLink className="size-3.5" />
+            打开 settings.json
+          </Button>
         }
       />
 
       <SettingsSectionBody>
           <section className="overflow-hidden rounded-lg border bg-card">
-            <SwitchRow
-              label="Commit 与 PR 署名"
-              hint="在 commit 和 PR 末尾附加 Claude Code 署名"
-              checked={attributionEnabled}
-              onChange={(v) =>
-                update({
-                  attribution: v ? DEFAULT_ATTRIBUTION : EMPTY_ATTRIBUTION
-                })
-              }
-              disabled={loading}
-            />
-            <SwitchRow
-              label="注入 Git 工作流指令"
-              hint="向 system prompt 注入内置的 Git 提交和 PR 流程指令"
-              checked={cur.includeGitInstructions}
-              onChange={(v) => update({ includeGitInstructions: v })}
-              disabled={loading}
-            />
-            <InputRow
-              label="PR URL 模板"
-              hint="未安装 gh 时用于构造 PR URL；留空使用 Claude Code 默认值"
-              value={cur.prUrlTemplate ?? ""}
-              onChange={(v) => update({ prUrlTemplate: v })}
-              placeholder="https://github.com/{owner}/{repo}/compare/{base}...{branch}?expand=1"
-              disabled={loading}
-            />
-            <div className="flex items-center justify-end gap-2 border-t bg-muted/30 px-5 py-3">
-              {dirty && <span className="text-xs text-warn">未保存</span>}
-              <Button
-                onClick={save}
-                disabled={!dirty || loading || saving}
-                size="sm"
-              >
-                <Save className="size-3.5" />
-                保存
-              </Button>
-            </div>
+            {loadError ? <div className="space-y-2 p-4">
+              <div role="alert" className="text-sm text-destructive">读取失败：{loadError}</div>
+              <Button size="sm" variant="outline" onClick={load}>重新读取</Button>
+            </div> : !cur ? <div role="status" className="p-4 text-sm">读取中…</div> : <>
+              {cur.attribution === "custom" ? (
+                <div className="flex items-center justify-between gap-4 border-b px-5 py-4 text-sm">
+                  提交与 PR 署名
+                  <span className="text-xs text-muted-foreground">已在 settings.json 中自定义</span>
+                </div>
+              ) : <SwitchRow
+                label="提交与 PR 署名"
+                hint="在提交和拉取请求中标注 Claude Code"
+                checked={cur.attribution}
+                onChange={(enabled) => void save({
+                  attribution: enabled ? { commit: null, pr: null } : { commit: "", pr: "" },
+                  includeCoAuthoredBy: null
+                })}
+                disabled={saving}
+              />}
+              <SwitchRow
+                label="内置 Git 指令"
+                hint="使用 Claude Code 的提交和 PR 工作流程"
+                checked={cur.includeGitInstructions}
+                onChange={(includeGitInstructions) => void save({ includeGitInstructions })}
+                disabled={saving}
+              />
+              <InputRow
+                label="PR URL 模板"
+                hint="未安装 gh 时使用，留空恢复默认"
+                value={template} onChange={setTemplate}
+                placeholder="https://github.com/{owner}/{repo}/compare/{base}...{branch}?expand=1"
+                disabled={saving}
+              />
+              {template !== cur.prUrlTemplate && <div className="flex justify-end px-5 py-3">
+                <Button onClick={() => void save({ prUrlTemplate: template.trim() || null })} disabled={saving} size="sm">
+                  <Save />{saving ? "保存中…" : "保存模板"}
+                </Button>
+              </div>}
+            </>}
           </section>
 
           <section className="overflow-hidden rounded-lg border bg-card">
@@ -328,9 +270,6 @@ export function Git() {
                   <Terminal className="size-4 text-muted-foreground" />
                   <h3 className="text-sm font-semibold">GitHub CLI</h3>
                 </div>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  检测 GitHub CLI 的安装和认证状态。
-                </p>
               </div>
               <Button
                 variant="outline"
@@ -345,10 +284,10 @@ export function Git() {
             <div className="space-y-2 px-5 py-4 text-sm">
               <StatusLine
                 label="安装状态"
-                value={gh?.installed ? "已安装" : "未安装"}
+                value={ghLoading ? "检测中…" : gh?.installed ? "已安装" : "未安装"}
                 tone={gh?.installed ? "ok" : "warn"}
               />
-              <StatusLine
+              {gh?.installed && <StatusLine
                 label="认证状态"
                 value={
                   gh?.authenticated
@@ -358,10 +297,10 @@ export function Git() {
                     : "未认证"
                 }
                 tone={gh?.authenticated ? "ok" : "warn"}
-              />
+              />}
               {gh?.version && <StatusLine label="版本" value={gh.version} />}
               {gh?.path && <StatusLine label="路径" value={gh.path} mono />}
-              <div className="flex flex-wrap items-center gap-2 pt-2">
+              {!ghLoading && gh?.installed && !gh.authenticated && <div className="flex flex-wrap items-center gap-2 pt-2">
                 <Button
                   variant="outline"
                   size="sm"
@@ -386,7 +325,7 @@ export function Git() {
                   <ExternalLink className="size-3.5" />
                   认证文档
                 </Button>
-              </div>
+              </div>}
               {gh?.message && (
                 <p className="text-xs text-muted-foreground">{gh.message}</p>
               )}
@@ -395,7 +334,7 @@ export function Git() {
 
           <InstructionBlock
             title="提交指令"
-            hint="保存到 ~/.claude/CLAUDE.md，Claude 生成 commit 信息时会参考"
+            hint="同步到全局 CLAUDE.md"
             value={instructions.commit}
             onChange={(v) => {
               setInstructions((i) => ({ ...i, commit: v }))
@@ -403,13 +342,13 @@ export function Git() {
             }}
             placeholder="添加 commit 信息指引…"
             dirty={commitDirty}
-            busy={syncingCommit}
+            busy={syncing}
             onSave={() => syncBlock("commit")}
           />
 
           <InstructionBlock
             title="PR 指令"
-            hint="保存到 ~/.claude/CLAUDE.md，Claude 生成 PR 标题和描述时会参考"
+            hint="同步到全局 CLAUDE.md"
             value={instructions.pr}
             onChange={(v) => {
               setInstructions((i) => ({ ...i, pr: v }))
@@ -417,7 +356,7 @@ export function Git() {
             }}
             placeholder="添加 PR 指引…"
             dirty={prDirty}
-            busy={syncingPr}
+            busy={syncing}
             onSave={() => syncBlock("pr")}
           />
       </SettingsSectionBody>
@@ -473,7 +412,7 @@ function SwitchRow({
           {hint}
         </div>
       </div>
-      <Switch checked={checked} onCheckedChange={onChange} disabled={disabled} />
+      <Switch aria-label={label} checked={checked} onCheckedChange={onChange} disabled={disabled} />
     </div>
   )
 }
@@ -502,6 +441,7 @@ function InputRow({
         </div>
       </div>
       <Input
+        aria-label={label}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
@@ -549,6 +489,7 @@ function InstructionBlock({
         </Button>
       </div>
       <Textarea
+        aria-label={title}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

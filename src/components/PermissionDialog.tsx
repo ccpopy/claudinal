@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ShieldAlert, ShieldCheck, XCircle } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { buildPermissionAllowResponse } from "@/lib/permissionPolicy"
 import {
   Dialog,
   DialogContent,
@@ -32,6 +34,7 @@ interface Props {
 
 export function PermissionDialog({ request, onSettled, canSettle }: Props) {
   const [busy, setBusy] = useState(false)
+  const [bashGrant, setBashGrant] = useState<PermissionRequestPayload | null>(null)
   const replyingRef = useRef(false)
   const activeRequestRef = useRef(request)
   activeRequestRef.current = request
@@ -58,7 +61,7 @@ export function PermissionDialog({ request, onSettled, canSettle }: Props) {
     replyingRef.current = false
   }, [request?.session_id, request?.request_id])
 
-  const settle = async (response: Record<string, unknown>) => {
+  const settle = async (response: Record<string, unknown>, remember?: "exact" | "category") => {
     if (!request || busy || replyingRef.current || canSettle?.() === false) return
     replyingRef.current = true
     setBusy(true)
@@ -69,22 +72,43 @@ export function PermissionDialog({ request, onSettled, canSettle }: Props) {
         transport: request.transport ?? null,
         response
       })
-      onSettled(request.request_id)
     } catch (e) {
       toast.error(`权限响应失败: ${String(e)}`)
       if (activeRequestRef.current?.session_id === request.session_id && activeRequestRef.current?.request_id === request.request_id) {
         replyingRef.current = false
         setBusy(false)
       }
+      return
     }
+    if (remember && canSettle?.() !== false) {
+      try {
+        const rule = remember === "exact" ? rememberExactPermissionRequest(request) : rememberCategoryPermissionRequest(request)
+        toast.success(`已记住项目规则 · ${rule.label}`)
+      } catch (error) {
+        toast.error(`本次已允许，保存规则失败：${String(error)}`)
+      }
+    }
+    onSettled(request.request_id)
   }
 
   const deny = () =>
     settle({
       behavior: "deny",
+      decisionClassification: "user_reject",
       message: "用户拒绝了这次权限请求，请不要执行该操作。"
     })
 
+  const allowRule = (rule: PermissionUpdate, destination: "session" | "localSettings") => {
+    if (!request) return
+    const source = destination === "session" ? "user_temporary" : "user_permanent"
+    void settle(buildPermissionAllowResponse(request, source, [{ ...rule, destination }]))
+  }
+  const hasOptions = canRememberExact || canRememberCategory || (supportsPermissionUpdates && (isEdit || addRulesSuggestion))
+  const tool = request?.request.tool_name ?? request?.request.display_name ?? "未知工具"
+  const bash = supportsPermissionUpdates && request?.request.tool_name === "Bash"
+  const allowSessionBash = bash && bashGrant === request
+  const description = request?.request.description
+  const input = request?.request.input
   return (
     <Dialog
       open={!!request}
@@ -104,183 +128,69 @@ export function PermissionDialog({ request, onSettled, canSettle }: Props) {
         onInteractOutside={(event) => event.preventDefault()}
         onPointerDownOutside={(event) => event.preventDefault()}
       >
-        <DialogHeader className="shrink-0 pr-6">
-          <DialogTitle className="flex items-center gap-2">
-            <ShieldAlert className="size-5 text-warn" />
-            需要授权
+        <DialogHeader className="pr-6">
+          <DialogTitle className="flex items-center gap-2 break-all">
+            <ShieldAlert className="size-5 shrink-0 text-warn" />
+            需要授权 · {tool}
           </DialogTitle>
-          <DialogDescription>
-            Claude Code 请求执行一个需要确认的操作。
+          <DialogDescription className="break-all" title={request?.session_id}>
+            {request?.cwd ?? request?.session_id}
           </DialogDescription>
         </DialogHeader>
-
-        {request && (
-          <ScrollArea className="min-h-0 overflow-hidden">
-            <div className="space-y-3 pr-3 text-sm">
-              <div className="rounded-md border bg-muted/30 px-3 py-2">
-                <div className="text-xs text-muted-foreground mb-1">工具</div>
-                <div className="font-mono break-all">
-                  {request.request.display_name ??
-                    request.request.tool_name ??
-                    "未知工具"}
-                </div>
-              </div>
-              <div className="rounded-md border bg-muted/30 px-3 py-2">
-                <div className="text-xs text-muted-foreground mb-1">来源</div>
-                <div className="space-y-1 font-mono text-xs">
-                  <div className="break-all">session: {request.session_id}</div>
-                  {request.cwd && <div className="break-all">cwd: {request.cwd}</div>}
-                </div>
-              </div>
-              {request.request.description && (
-                <div className="rounded-md border bg-muted/30 px-3 py-2">
-                  <div className="text-xs text-muted-foreground mb-1">说明</div>
-                  <div className="break-all">{request.request.description}</div>
-                </div>
-              )}
-              <div>
-                <div className="text-xs text-muted-foreground mb-1">参数</div>
-                <ToolInputView input={request.request.input} />
-              </div>
-              {canRememberCategory && permissionCategory && (
-                <div className="rounded-md border bg-muted/30 px-3 py-2">
-                  <div className="mb-1 text-xs text-muted-foreground">
-                    可记住的权限分类
+        {request && <ScrollArea className="min-h-0 overflow-hidden">
+          <div className="space-y-3 pr-3 text-sm">
+            {description && description !== tool && description !== input?.command && description !== input?.file_path &&
+              <p className="break-words">{description}</p>}
+            <ToolInputView input={input} />
+            {bash && <div className="space-y-1">
+              <label className="flex w-fit cursor-pointer items-center gap-2">
+                <Checkbox checked={allowSessionBash} disabled={busy}
+                  onCheckedChange={(checked) => setBashGrant(checked === true ? request : null)} />
+                本会话允许所有 Bash 命令
+              </label>
+              {allowSessionBash && <p className="pl-6 text-xs text-warn" role="status">包括写入和删除文件。会话进程重启后失效。</p>}
+            </div>}
+            {!allowSessionBash && hasOptions && <details key={request.request_id} className="border-t pt-3">
+              <summary className="cursor-pointer text-sm font-medium">更多授权范围</summary>
+              <div className="mt-3 space-y-3">
+                {supportsPermissionUpdates && isEdit && <Button variant="outline" size="sm" disabled={busy}
+                  onClick={() => allowRule(acceptEditsSuggestion ?? { type: "setMode", mode: "acceptEdits" }, "session")}>
+                  本会话允许所有编辑
+                </Button>}
+                {supportsPermissionUpdates && addRulesSuggestion && <div className="space-y-2">
+                  {addRulesSuggestion.rules?.map((rule, i) => <div key={i} className="break-all font-mono text-xs">
+                    {rule.toolName ?? tool}{rule.ruleContent && ` (${rule.ruleContent})`}
+                  </div>)}
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" disabled={busy} onClick={() => allowRule(addRulesSuggestion, "session")}>本会话允许此规则</Button>
+                    <Button variant="outline" size="sm" disabled={busy} onClick={() => allowRule(addRulesSuggestion, "localSettings")}>本项目始终允许此规则</Button>
                   </div>
-                  <div className="font-medium">{permissionCategory.label}</div>
-                  <div className="mt-2 space-y-1 text-xs leading-relaxed text-muted-foreground">
-                    <div>
-                      <span className="font-medium text-foreground">范围：</span>
-                      {permissionCategory.scope}
-                    </div>
-                    <div>
-                      <span className="font-medium text-foreground">风险：</span>
-                      {permissionCategory.risk}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </ScrollArea>
-        )}
-
-        <DialogFooter className="shrink-0 flex-wrap sm:justify-between">
-          <Button
-            type="button"
-            variant="destructive"
-            onClick={deny}
-            disabled={!request || busy}
-          >
-            <XCircle />
-            否
-          </Button>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                if (request) settle(allowResponse(request))
-              }}
-              disabled={!request || busy}
-            >
-              <ShieldCheck />
-              是
-            </Button>
-            {supportsPermissionUpdates && isEdit && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  if (!request) return
-                  settle(
-                    allowResponse(request, [
-                      withDestination(
-                        acceptEditsSuggestion ?? {
-                          type: "setMode",
-                          mode: "acceptEdits"
-                        },
-                        "session"
-                      )
-                    ])
-                  )
-                }}
-                disabled={!request || busy}
-              >
-                此次会话允许所有编辑
-              </Button>
-            )}
-            {supportsPermissionUpdates && addRulesSuggestion && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  if (!request) return
-                  settle(
-                    allowResponse(request, [
-                      withDestination(addRulesSuggestion, "session")
-                    ])
-                  )
-                }}
-                disabled={!request || busy}
-              >
-                此次会话允许此类工具
-              </Button>
-            )}
-            {supportsPermissionUpdates && addRulesSuggestion && (
-              <Button
-                type="button"
-                onClick={() => {
-                  if (!request) return
-                  settle(
-                    allowResponse(request, [
-                      withDestination(addRulesSuggestion, "localSettings")
-                    ])
-                  )
-                }}
-                disabled={!request || busy}
-              >
-                以后允许此类工具
-              </Button>
-            )}
-            {canRememberCategory && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  if (!request || busy || replyingRef.current || canSettle?.() === false) return
-                  try {
-                    const rule = rememberCategoryPermissionRequest(request)
-                    toast.success(`已记住此项目下的分类规则: ${rule.label}`)
-                    settle(allowResponse(request))
-                  } catch (e) {
-                    toast.error(String(e))
-                  }
-                }}
-                disabled={!request || busy}
-              >
-                以后允许此分类
-              </Button>
-            )}
-            {canRememberExact && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  if (!request || busy || replyingRef.current || canSettle?.() === false) return
-                  try {
-                    rememberExactPermissionRequest(request)
-                    toast.success("已记录此项目下该命令")
-                    settle(allowResponse(request))
-                  } catch (e) {
-                    toast.error(String(e))
-                  }
-                }}
-                disabled={!request || busy}
-              >
-                以后允许此类命令
-              </Button>
-            )}
+                </div>}
+                {canRememberExact && <Button variant="outline" size="sm" disabled={busy}
+                  onClick={() => settle(buildPermissionAllowResponse(request, "user_permanent"), "exact")}>
+                  本项目始终允许此命令
+                </Button>}
+                {canRememberCategory && permissionCategory && <div className="space-y-2 text-xs">
+                  <p>{permissionCategory.scope}</p>
+                  <p className="text-muted-foreground">{permissionCategory.risk}</p>
+                  <Button variant="outline" size="sm" disabled={busy}
+                    onClick={() => settle(buildPermissionAllowResponse(request, "user_permanent"), "category")}>
+                    本项目允许 · {permissionCategory.label}
+                  </Button>
+                </div>}
+              </div>
+            </details>}
           </div>
+        </ScrollArea>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={deny} disabled={!request || busy}>
+            <XCircle />拒绝
+          </Button>
+          <Button type="button" onClick={() => allowSessionBash
+            ? allowRule({ type: "addRules", behavior: "allow", rules: [{ toolName: "Bash" }] }, "session")
+            : request && settle(buildPermissionAllowResponse(request))} disabled={!request || busy}>
+            <ShieldCheck />{allowSessionBash ? "允许本会话" : "允许一次"}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -321,13 +231,6 @@ function firstAcceptEditsSuggestion(
   )
 }
 
-function withDestination(
-  update: PermissionUpdate,
-  destination: "session" | "localSettings"
-): PermissionUpdate {
-  return { ...update, destination }
-}
-
 function isEditRequest(request: PermissionRequestPayload | null): boolean {
   const name = request?.request.tool_name?.toLowerCase()
   return (
@@ -338,26 +241,15 @@ function isEditRequest(request: PermissionRequestPayload | null): boolean {
   )
 }
 
-function allowResponse(
-  request: PermissionRequestPayload,
-  updatedPermissions?: PermissionUpdate[]
-): Record<string, unknown> {
-  const response: Record<string, unknown> = { behavior: "allow" }
-  if (request.request.input !== undefined) {
-    response.updatedInput = request.request.input
-  }
-  if (updatedPermissions?.length) {
-    response.updatedPermissions = updatedPermissions
-  }
-  return response
-}
-
 function ToolInputView({
   input
 }: {
   input: Record<string, unknown> | undefined
 }) {
   const entries = input ? Object.entries(input) : []
+  if (entries.length === 1 && entries[0][0] === "command" && typeof entries[0][1] === "string") {
+    return <pre className="whitespace-pre-wrap break-all rounded-md border bg-muted/30 p-3 font-mono text-sm">{entries[0][1]}</pre>
+  }
   if (entries.length === 0) {
     return (
       <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
@@ -375,15 +267,7 @@ function ToolInputView({
 }
 
 function ToolInputField({ name, value }: { name: string; value: unknown }) {
-  if (value === null || value === undefined) {
-    return (
-      <div className="flex flex-wrap items-baseline gap-2">
-        <span className="font-mono text-muted-foreground">{name}:</span>
-        <span className="font-mono">{String(value)}</span>
-      </div>
-    )
-  }
-  if (typeof value === "boolean" || typeof value === "number") {
+  if (value == null || typeof value === "boolean" || typeof value === "number") {
     return (
       <div className="flex flex-wrap items-baseline gap-2">
         <span className="font-mono text-muted-foreground">{name}:</span>
@@ -397,7 +281,7 @@ function ToolInputField({ name, value }: { name: string; value: unknown }) {
       return (
         <div className="space-y-1">
           <div className="font-mono text-muted-foreground">{name}</div>
-          <pre className="rounded border bg-background p-2 font-mono whitespace-pre-wrap break-words">
+          <pre className="rounded border bg-background p-2 font-mono whitespace-pre-wrap break-all">
             {value}
           </pre>
         </div>
@@ -413,7 +297,7 @@ function ToolInputField({ name, value }: { name: string; value: unknown }) {
   return (
     <div className="space-y-1">
       <div className="font-mono text-muted-foreground">{name}</div>
-      <pre className="rounded border bg-background p-2 font-mono whitespace-pre-wrap break-words">
+      <pre className="rounded border bg-background p-2 font-mono whitespace-pre-wrap break-all">
         {JSON.stringify(value, null, 2)}
       </pre>
     </div>

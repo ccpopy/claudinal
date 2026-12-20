@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { computerUse, computerUseTierLabel, type ComputerUseSnapshot } from "@/lib/computerUse"
 import { useComputerUseSnapshot } from "@/hooks/useComputerUse"
 import type { ComputerUsePermissionRequest, ComputerUseStatus } from "@/lib/ipc"
-import { loadSettings, saveSettings } from "@/lib/settings"
+import { saveSettings } from "@/lib/settings"
 
 function driverSummary(driver: ComputerUseStatus["driver"] | undefined) {
   if (!driver) return "正在检查…"
@@ -27,7 +27,10 @@ export function ComputerUseEnableSwitch({ snapshot }: { snapshot: ComputerUseSna
       <div className="mt-0.5 text-xs text-muted-foreground">{ready || snapshot.selected ? "新会话生效，每个应用首次使用时需你确认。" : "请先安装 CuaDriver。"}</div>
     </div>
     <Switch id="computer-use-enabled" checked={snapshot.selected} disabled={!snapshot.selected && !ready}
-      onCheckedChange={(enabled) => saveSettings({ ...loadSettings(), computerUseEnabled: enabled })} />
+      onCheckedChange={(enabled) => {
+        try { saveSettings({ computerUseEnabled: enabled }) }
+        catch (error) { toast.error(`保存失败：${String(error)}`) }
+      }} />
   </div>
 }
 

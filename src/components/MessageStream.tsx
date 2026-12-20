@@ -15,6 +15,7 @@ import type { SubagentTask } from "@/lib/subagents"
 import type { UIBlock, UIEntry, UIMessage } from "@/types/ui"
 import { ChatTimelineNav, type ChatTimelineItem } from "./ChatTimelineNav"
 import { MessageCard } from "./MessageCard"
+import { TurnFilesContext } from "./LocalFileContextMenu"
 import { RunGroup, type RunStep } from "./RunGroup"
 import { RunReviewCard } from "./RunReviewCard"
 import { FoldReveal } from "@/lib/foldState"
@@ -121,7 +122,7 @@ function resultFinalText(
  */
 function rendersStandaloneEntry(entry: UIEntry, entries: UIEntry[], index: number): boolean {
   if (entry.kind === "rate_limit" || entry.kind === "unknown") return false
-  if (entry.kind === "system_status") return entry.status.startsWith("CLI 正在恢复")
+  if (entry.kind === "system_status") return !!entry.severity
   if (entry.kind === "system_init") {
     for (let i = index - 1; i >= 0; i--) {
       const previous = entries[i]
@@ -219,7 +220,6 @@ export function buildGroups(entries: UIEntry[], liveStreaming: boolean): Group[]
           stamp(m.ts)
         }
         if (userVisible.length > 0) {
-          state.hasFinalAssistantText = false
           if (m.delivery === "guide") {
             const group: MsgGroup = { kind: "msg", key: `msg-${m.id}`, msg: visibleMessage(m, userVisible) }
             // The continuation result already opened this guide's stage run;
@@ -233,6 +233,8 @@ export function buildGroups(entries: UIEntry[], liveStreaming: boolean): Group[]
           if (m.deliveryState && ["preparing", "needs_confirmation", "queued", "paused", "cancelled", "failed", "delivery_unknown"].includes(m.deliveryState)) {
             groups.push({ kind: "msg", key: `msg-${m.id}`, msg: visibleMessage(m, userVisible) }); continue
           }
+          // A guide or unsent input does not end the previous assistant response.
+          state.hasFinalAssistantText = false
           if (state.current) state.current.running = false
           state.current = null
           groups.push({
@@ -671,6 +673,7 @@ export function MessageStream({
   }
 
   let reviewIndex = 0
+  let turnSteps: RunStep[] = []
   return (
     <ScrollArea ref={ref} className="relative flex-1 min-h-0 overflow-hidden" viewportClassName="[overflow-anchor:none]">
       <div
@@ -679,6 +682,7 @@ export function MessageStream({
       >
         {groups.map((g) => {
           if (g.kind === "msg") {
+            if (g.msg.role === "user" && g.msg.delivery !== "guide") turnSteps = []
             return (
               <div
                 key={g.key}
@@ -688,42 +692,49 @@ export function MessageStream({
                 className="scroll-mt-6 rounded-sm focus:outline-none"
               >
                 <FoldReveal requestId={navigation?.groupKey === g.key ? navigationRequest?.id : undefined}>
-                <MemoMessageCard
-                  submissionActions={submissionActions}
-                  entry={g.msg}
-                  cwd={cwd}
-                  retryableMessageIds={retryableMessageIds}
-                  slashCommands={slashCommands}
-                  onRetryMessage={onRetryMessage}
-                  onOpenPermissions={onOpenPermissions}
-                  onRewindMessage={onRewindMessage}
-                />
+                  <TurnFilesContext.Provider value={{ steps: turnSteps, files: matchedReviews[reviewIndex]?.diff.files }}>
+                    <MemoMessageCard
+                      submissionActions={submissionActions}
+                      entry={g.msg}
+                      cwd={cwd}
+                      retryableMessageIds={retryableMessageIds}
+                      slashCommands={slashCommands}
+                      onRetryMessage={onRetryMessage}
+                      onOpenPermissions={onOpenPermissions}
+                      onRewindMessage={onRewindMessage}
+                    />
+                  </TurnFilesContext.Provider>
                 </FoldReveal>
               </div>
             )
           }
           if (g.kind === "run") {
+            // An immediate guide may split one file-review boundary into multiple stages.
+            turnSteps = turnSteps.length ? turnSteps.concat(g.steps) : g.steps
             return (
               <div key={g.key} ref={getTimelineTargetRef(g.key)} data-navigation-group={g.key}>
-              <RunGroup
-                steps={g.steps}
-                running={g.running}
-                background={g.background}
-                continuationResult={g.continuationResult}
-                cwd={cwd}
-                durationMs={g.durationMs}
-                startTs={g.startTs}
-                endTs={g.endTs}
-                pendingSubagentCount={g.running ? pendingSubagentCount : 0}
-                subagents={subagents}
-                onOpenSubagent={onOpenSubagent}
-                navigation={navigation?.groupKey === g.key && navigation.stepKey && navigationRequest
-                  ? { requestId: navigationRequest.id, stepKey: navigation.stepKey } : undefined}
-              />
+                <TurnFilesContext.Provider value={{ steps: turnSteps, files: matchedReviews[reviewIndex]?.diff.files }}>
+                  <RunGroup
+                    steps={g.steps}
+                    running={g.running}
+                    background={g.background}
+                    continuationResult={g.continuationResult}
+                    cwd={cwd}
+                    durationMs={g.durationMs}
+                    startTs={g.startTs}
+                    endTs={g.endTs}
+                    pendingSubagentCount={g.running ? pendingSubagentCount : 0}
+                    subagents={subagents}
+                    onOpenSubagent={onOpenSubagent}
+                    navigation={navigation?.groupKey === g.key && navigation.stepKey && navigationRequest
+                      ? { requestId: navigationRequest.id, stepKey: navigation.stepKey } : undefined}
+                  />
+                </TurnFilesContext.Provider>
               </div>
             )
           }
           if (g.entry.kind === "result") {
+            turnSteps = []
             const review = matchedReviews[reviewIndex++]
             return (
               <div key={g.key}>

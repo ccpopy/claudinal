@@ -47,13 +47,9 @@ export function ChatTimelineNav({
   const boundaryRef = useRef<HTMLElement | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
   const pointerFrameRef = useRef<number | null>(null)
-  const pendingPointerYRef = useRef<number | null>(null)
-  const pointerInsideRef = useRef(false)
-  const pointerSessionRef = useRef(0)
   const [railHeight, setRailHeight] = useState<number | null>(null)
   const [railLeft, setRailLeft] = useState<number | null>(null)
-  const [pointerY, setPointerY] = useState<number | null>(null)
-  const [focusedId, setFocusedId] = useState<string | null>(null)
+  const [preview, setPreview] = useState<{ id: string; y: number | null } | null>(null)
 
   useEffect(() => {
     const boundary = boundaryRef.current
@@ -99,62 +95,53 @@ export function ChatTimelineNav({
     return () => observer.disconnect()
   }, [items, railLeft])
 
-  useEffect(
-    () => () => {
-      if (pointerFrameRef.current !== null) {
-        window.cancelAnimationFrame(pointerFrameRef.current)
-      }
-      pointerInsideRef.current = false
-      pointerSessionRef.current += 1
-      pendingPointerYRef.current = null
-    },
-    []
-  )
-
-  const handlePointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const content = contentRef.current
-      if (!content) return
-      pointerInsideRef.current = true
-      pendingPointerYRef.current = event.clientY - content.getBoundingClientRect().top
-      if (pointerFrameRef.current !== null) return
-      const session = pointerSessionRef.current
-      pointerFrameRef.current = window.requestAnimationFrame(() => {
-        pointerFrameRef.current = null
-        if (
-          !pointerInsideRef.current ||
-          session !== pointerSessionRef.current ||
-          pendingPointerYRef.current === null
-        ) {
-          return
-        }
-        setPointerY(pendingPointerYRef.current)
-      })
-    },
-    []
-  )
-
-  const resetPointerInteraction = useCallback(() => {
-    pointerInsideRef.current = false
-    pointerSessionRef.current += 1
-    pendingPointerYRef.current = null
+  const dismiss = useCallback(() => {
     if (pointerFrameRef.current !== null) {
       window.cancelAnimationFrame(pointerFrameRef.current)
       pointerFrameRef.current = null
     }
-    setPointerY(null)
+    setPreview(null)
   }, [])
 
-  // 切换会话、rail 隐藏重排时元素会在指针下被替换，pointerleave 不一定触发；
-  // 内容变化或窗口失焦后若指针已不在 rail 上，清掉残留的放大状态。
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") return
+    const marker = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-marker-id]")
+    const id = marker?.dataset.markerId
+    if (!id) return dismiss()
+    const y = event.clientY
+    if (pointerFrameRef.current !== null) window.cancelAnimationFrame(pointerFrameRef.current)
+    pointerFrameRef.current = window.requestAnimationFrame(() => {
+      pointerFrameRef.current = null
+      const content = contentRef.current
+      if (content && marker.matches(":hover")) setPreview({ id, y: y - content.getBoundingClientRect().top })
+    })
+  }
+
+  // A portalled tooltip can outlive its trigger's hover after blur, scroll or reflow.
+  const previewOpen = preview !== null
   useEffect(() => {
-    if (!contentRef.current?.matches(":hover")) resetPointerInteraction()
-  }, [items, railLeft, resetPointerInteraction])
+    const leave = (event: PointerEvent) => {
+      if (!contentRef.current?.contains(event.target as Node)) dismiss()
+    }
+    window.addEventListener("blur", dismiss)
+    document.addEventListener("visibilitychange", dismiss)
+    if (previewOpen) document.addEventListener("pointermove", leave, true)
+    return () => {
+      window.removeEventListener("blur", dismiss)
+      document.removeEventListener("visibilitychange", dismiss)
+      document.removeEventListener("pointermove", leave, true)
+    }
+  }, [previewOpen, dismiss])
 
   useEffect(() => {
-    window.addEventListener("blur", resetPointerInteraction)
-    return () => window.removeEventListener("blur", resetPointerInteraction)
-  }, [resetPointerInteraction])
+    if (!preview) return
+    const marker = contentRef.current?.querySelector<HTMLButtonElement>('[data-preview]')
+    if (!marker?.matches(preview.y === null ? ":focus-visible" : ":hover") || !marker.getClientRects().length) dismiss()
+  }, [items, railLeft, railHeight, preview, dismiss])
+
+  useEffect(() => () => {
+    if (pointerFrameRef.current !== null) window.cancelAnimationFrame(pointerFrameRef.current)
+  }, [])
 
   if (!hasItems) return null
   return (
@@ -172,29 +159,28 @@ export function ChatTimelineNav({
         className="pointer-events-auto relative w-full"
         style={railHeight ? { height: railHeight } : undefined}
       >
-        <ScrollArea className="h-full w-full">
+        <ScrollArea className="h-full w-full" onScrollCapture={dismiss}>
           <div
             ref={contentRef}
             className="flex cursor-pointer flex-col gap-2 pr-2.5"
-            onPointerEnter={() => {
-              pointerInsideRef.current = true
-            }}
             onPointerMove={handlePointerMove}
-            onPointerLeave={resetPointerInteraction}
-            onPointerCancel={resetPointerInteraction}
+            onPointerLeave={dismiss}
+            onPointerCancel={dismiss}
           >
             {items.map((item, index) => {
               const active = item.id === activeId
               const visible = visibleIds.has(item.id)
-              const focused = item.id === focusedId
+              const shown = preview?.id === item.id
+              const focused = shown && preview.y === null
               const markerCenterY = index * MARKER_PITCH + MARKER_HEIGHT / 2
               const markerWidth = chatTimelineMarkerWidth(
-                focused ? markerCenterY : pointerY,
+                focused ? markerCenterY : preview?.y ?? null,
                 markerCenterY
               )
               return (
                 <Tooltip
                   key={item.id}
+                  open={shown}
                   delayDuration={0}
                   disableHoverableContent
                 >
@@ -203,17 +189,13 @@ export function ChatTimelineNav({
                       type="button"
                       aria-label={`跳转到${item.label}`}
                       aria-current={active ? "location" : undefined}
-                      onClick={() => onSelect(item.id)}
-                      onFocus={(event) =>
-                        setFocusedId(
-                          event.currentTarget.matches(":focus-visible")
-                            ? item.id
-                            : null
-                        )
-                      }
-                      onBlur={() => setFocusedId((id) =>
-                        id === item.id ? null : id
-                      )}
+                      data-marker-id={item.id}
+                      data-preview={shown ? "" : undefined}
+                      onClick={() => { dismiss(); onSelect(item.id) }}
+                      onFocus={(event) => {
+                        if (event.currentTarget.matches(":focus-visible")) setPreview({ id: item.id, y: null })
+                      }}
+                      onBlur={() => { if (focused) dismiss() }}
                       className={cn(
                         "group/timeline-marker relative flex h-0.5 w-full shrink-0 items-center justify-start rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
                         item.queued && "opacity-60"
@@ -226,14 +208,15 @@ export function ChatTimelineNav({
                           visible || active
                             ? "bg-foreground/70"
                             : "bg-muted-foreground/30",
-                          "group-hover/timeline-marker:bg-foreground/90",
-                          focused && "bg-foreground/90"
+                          shown && "bg-foreground/90"
                         )}
                         style={{ width: markerWidth }}
                       />
                     </button>
                   </TooltipTrigger>
                   <TooltipContent
+                    onEscapeKeyDown={dismiss}
+                    onPointerDownOutside={dismiss}
                     side="right"
                     align="center"
                     sideOffset={10}

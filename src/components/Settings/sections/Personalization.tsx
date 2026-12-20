@@ -28,7 +28,6 @@ import {
   saveSettings,
   type AppSettings
 } from "@/lib/settings"
-import { loadSlashCommandsCache } from "@/lib/slashCommands"
 import {
   SettingsCard,
   SettingsCardTitle,
@@ -38,6 +37,7 @@ import {
 } from "./layout"
 
 interface Props {
+  slashCommands?: string[]
   cwd?: string | null
 }
 
@@ -86,7 +86,7 @@ const FALLBACK_SLASH = [
   "usage"
 ]
 
-export function Personalization({ cwd }: Props) {
+export function Personalization({ cwd, slashCommands }: Props) {
   const [scope, setScope] = useState<SettingsScope>("global")
   const [filePath, setFilePath] = useState<string>("")
   const [content, setContent] = useState<string>("")
@@ -170,14 +170,12 @@ export function Personalization({ cwd }: Props) {
 
   // —— pinned slash 部分 ——
   const slashPool = useMemo(() => {
-    const cached = loadSlashCommandsCache()
     const merged = new Set<string>([
-      ...cached,
-      ...FALLBACK_SLASH,
+      ...(slashCommands ?? FALLBACK_SLASH),
       ...settings.pinnedSlash
     ])
     return Array.from(merged).sort((a, b) => a.localeCompare(b))
-  }, [settings.pinnedSlash])
+  }, [settings.pinnedSlash, slashCommands])
 
   const filteredSlash = useMemo(() => {
     const q = slashSearch.trim().toLowerCase()
@@ -185,26 +183,16 @@ export function Personalization({ cwd }: Props) {
     return slashPool.filter((s) => s.toLowerCase().includes(q))
   }, [slashPool, slashSearch])
 
-  const togglePin = (cmd: string) => {
-    setSettings((cur) => {
-      const has = cur.pinnedSlash.includes(cmd)
-      const next: AppSettings = {
-        ...cur,
-        pinnedSlash: has
-          ? cur.pinnedSlash.filter((c) => c !== cmd)
-          : [...cur.pinnedSlash, cmd]
-      }
-      saveSettings(next)
-      return next
-    })
+  const savePins = (pinnedSlash: string[]) => {
+    try {
+      setSettings(saveSettings({ pinnedSlash }))
+    } catch (error) {
+      toast.error(`保存失败：${String(error)}`)
+    }
   }
-
-  const clearPins = () => {
-    setSettings((cur) => {
-      const next: AppSettings = { ...cur, pinnedSlash: [] }
-      saveSettings(next)
-      return next
-    })
+  const togglePin = (cmd: string) => {
+    const pins = settings.pinnedSlash
+    savePins(pins.includes(cmd) ? pins.filter((name) => name !== cmd) : [...pins, cmd])
   }
 
   return (
@@ -320,7 +308,7 @@ export function Personalization({ cwd }: Props) {
         <SettingsCard>
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <SettingsCardTitle description="置顶的命令在输入 / 时排在最前。">
+              <SettingsCardTitle>
                 高频命令置顶
               </SettingsCardTitle>
             </div>
@@ -328,7 +316,7 @@ export function Personalization({ cwd }: Props) {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={clearPins}
+                onClick={() => savePins([])}
                 className="-mt-1 shrink-0 text-muted-foreground"
               >
                 <PinOff className="size-3.5" />
@@ -365,7 +353,7 @@ export function Personalization({ cwd }: Props) {
             <ScrollArea className="max-h-[260px] rounded-md border" viewportClassName="max-h-[260px]">
               {filteredSlash.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-                  暂无命令；启动一次会话后会读取 CLI 提供的命令列表。
+                  没有匹配的命令
                 </div>
               ) : (
                 <ul className="divide-y">

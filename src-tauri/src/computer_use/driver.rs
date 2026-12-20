@@ -871,7 +871,8 @@ mod tests {
         })
         .await
         .expect("fake driver did not complete its startup handshake");
-        std::fs::remove_file(directory.join("ready")).unwrap();
+        // WriteAllText creates the marker before closing its Windows file handle.
+        // Remove it alongside "admitted" only after the fixture has been reaped.
         pending.0.take().unwrap()
     }
 
@@ -1061,9 +1062,11 @@ mod tests {
             .is_err());
         assert!(!worker_directory.join("late").exists());
         drop(worker);
+        std::fs::remove_file(worker_directory.join("ready")).unwrap();
         std::fs::remove_file(worker_directory.join("admitted")).unwrap();
         std::fs::remove_dir(worker_directory).unwrap();
         drop(driver);
+        std::fs::remove_file(directory.join("ready")).unwrap();
         std::fs::remove_file(directory.join("admitted")).unwrap();
         std::fs::remove_file(directory.join("lease")).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -1091,6 +1094,7 @@ mod tests {
             .unwrap();
         assert!(!directory.join("late").exists());
         drop(driver);
+        std::fs::remove_file(directory.join("ready")).unwrap();
         std::fs::remove_file(directory.join("admitted")).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

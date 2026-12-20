@@ -684,7 +684,7 @@ async fn run_command_spec(
 
 #[tauri::command]
 pub async fn spawn_session(
-    runtime_id: Option<String>,
+    runtime_id: String,
     fork_session: Option<bool>,
     resume_session_at: Option<String>,
     app: AppHandle,
@@ -705,14 +705,12 @@ pub async fn spawn_session(
     collab_provider_paths: Option<std::collections::HashMap<String, String>>,
     collab_enabled_providers: Option<Vec<String>>,
     collab_settings: Option<crate::collab::types::CollabRuntimeSettings>,
-    file_checkpointing: Option<bool>,
-    forward_subagent_text: Option<bool>,
     prompt_suggestions: Option<bool>,
     ultracode: Option<bool>,
     fast_mode: Option<bool>,
     enable_workflows: Option<bool>,
     model_settings: Option<Value>,
-) -> Result<String> {
+) -> Result<crate::proc::capabilities::CliCapabilities> {
     if !std::path::Path::new(&cwd).is_dir() {
         return Err(Error::Other(format!("cwd not a directory: {cwd}")));
     }
@@ -779,11 +777,7 @@ pub async fn spawn_session(
     if let Some(config) = permission_mcp_config {
         merge_mcp_config(&mut merged_mcp_config, config);
     }
-    let mut runtime_id = runtime_id;
     if collab_mcp_enabled.unwrap_or(false) {
-        if runtime_id.is_none() {
-            runtime_id = Some(uuid::Uuid::new_v4().to_string());
-        }
         let mut settings = collab_settings.unwrap_or_default();
         settings.enabled = true;
         settings.session_permission_mode = permission_mode.clone();
@@ -799,13 +793,13 @@ pub async fn spawn_session(
                 settings.enabled_providers = providers;
             }
         }
-        let session_hint = if !fork_session.unwrap_or(false) {
-            resume_session_id.clone().or_else(|| runtime_id.clone())
+        let session_hint = if fork_session.unwrap_or(false) {
+            &runtime_id
         } else {
-            runtime_id.clone()
+            resume_session_id.as_ref().unwrap_or(&runtime_id)
         };
         let broker_env = collab_broker
-            .coordinator_env(&cwd, session_hint, Some(settings))
+            .coordinator_env(&cwd, Some(session_hint.clone()), Some(settings))
             .await?;
         env.extend(broker_env);
         merge_mcp_config(
@@ -815,7 +809,7 @@ pub async fn spawn_session(
     }
     let mcp_config = serialize_runtime_mcp_config(merged_mcp_config)?;
     let opts = SpawnOptions {
-        runtime_id,
+        runtime_id: runtime_id.clone(),
         fork_session: fork_session.unwrap_or(false),
         resume_session_at,
         cwd: cwd.into(),
@@ -829,26 +823,24 @@ pub async fn spawn_session(
         mcp_config,
         computer_use_enabled: computer_use_enabled.unwrap_or(false),
         settings_json,
-        file_checkpointing,
-        forward_subagent_text,
         prompt_suggestions,
         ultracode,
         fast_mode,
         enable_workflows,
         model_settings,
     };
-    let session_id = manager.spawn(app.clone(), opts).await?;
+    let capabilities = manager.spawn(app.clone(), opts).await?;
     // CLI 在 stream-json 模式下对 429/5xx 静默退避重试，本地代理的状态事件是 GUI
     // 唯一的可见性来源；unbounded channel 缓冲 spawn 完成前已发生的事件，不丢。
     if let Some(mut status_rx) = proxy_status_rx {
-        let topic = format!("claude://session/{session_id}/proxy-status");
+        let topic = format!("claude://session/{runtime_id}/proxy-status");
         tokio::spawn(async move {
             while let Some(event) = status_rx.recv().await {
                 let _ = app.emit(&topic, event);
             }
         });
     }
-    Ok(session_id)
+    Ok(capabilities)
 }
 
 fn version_at_least(version: &str, min_version: &str) -> Option<bool> {
@@ -1256,27 +1248,11 @@ pub async fn send_user_message(
     manager: State<'_, Manager>,
     session_id: String,
     content_blocks: Value,
-    client_message_id: Option<String>,
-    delivery: Option<crate::proc::manager::UserDelivery>,
+    client_message_id: String,
+    delivery: crate::proc::manager::UserDelivery,
 ) -> Result<()> {
     manager
-        .send(
-            &session_id,
-            content_blocks,
-            client_message_id,
-            delivery.unwrap_or_default(),
-        )
-        .await
-}
-
-#[tauri::command]
-pub async fn send_skill_invocation(
-    manager: State<'_, Manager>,
-    session_id: String,
-    command_text: String,
-) -> Result<()> {
-    manager
-        .send_skill_invocation(&session_id, command_text)
+        .send(&session_id, content_blocks, client_message_id, delivery)
         .await
 }
 
@@ -1313,10 +1289,13 @@ pub(crate) fn runtime_provider_env(
         .collect()
 }
 
-/// 软中断当前回合：写 interrupt control_request 到 CLI stdin，进程与会话保活。
 #[tauri::command]
-pub async fn interrupt_session(manager: State<'_, Manager>, session_id: String) -> Result<()> {
-    manager.interrupt(&session_id).await
+pub async fn interrupt_session(
+    manager: State<'_, Manager>,
+    session_id: String,
+    cancel_queued: bool,
+) -> Result<crate::proc::runtime_controls::InterruptOutcome> {
+    manager.interrupt(&session_id, cancel_queued).await
 }
 
 /// 返回当前 Claude CLI `--effort` 支持的档位列表（解析 `--help`）。
@@ -1324,6 +1303,11 @@ pub async fn interrupt_session(manager: State<'_, Manager>, session_id: String) 
 #[tauri::command]
 pub async fn detect_effort_levels(manager: State<'_, Manager>) -> Result<Vec<String>> {
     Ok(manager.effort_levels().await.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn get_session_models(manager: State<'_, Manager>, session_id: String) -> Result<Value> {
+    manager.runtime_models(&session_id).await
 }
 
 #[tauri::command]
@@ -1339,8 +1323,11 @@ pub async fn apply_session_runtime_settings(
     manager: State<'_, Manager>,
     session_id: String,
     settings: Value,
+    model: Option<String>,
 ) -> Result<Value> {
-    manager.apply_runtime_settings(&session_id, settings).await
+    manager
+        .apply_runtime_settings(&session_id, settings, model)
+        .await
 }
 
 #[tauri::command]
@@ -1737,6 +1724,7 @@ fn git_worktree_status_inner(cwd: String) -> Result<GitWorktreeStatus> {
     let status_raw = command_stdout(std::process::Command::new("git").args([
         "-C",
         &cwd,
+        "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
@@ -1805,6 +1793,7 @@ pub async fn worktree_diff(cwd: String) -> Result<WorktreeDiff> {
     let status_raw = command_stdout(std::process::Command::new("git").args([
         "-C",
         &cwd,
+        "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
@@ -2972,6 +2961,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_patches_preserve_concurrent_and_unrelated_fields() {
+        use serde_json::json;
+        let path =
+            std::env::temp_dir().join(format!("claudinal-settings-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, r#"{"env":{"KEEP":"untouched","OLD":"remove"},"modelSettings":{"opus":{"autoCompactWindow":"auto"}},"model":"opus"}"#).unwrap();
+        std::thread::scope(|scope| {
+            for patch in [
+                json!({"env":{"OLD":null}}),
+                json!({"modelSettings":{"opus":{"effortLevel":"high"}}}),
+                json!({"language":"Chinese","model":null}),
+                json!({"attribution":{"commit":"test"}}),
+            ] {
+                let path = &path;
+                scope.spawn(move || {
+                    patch_settings_file(path, patch.as_object().unwrap().clone()).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            read_settings_object(&path).unwrap().unwrap(),
+            json!({
+                "env":{"KEEP":"untouched"}, "modelSettings":{"opus":{"autoCompactWindow":"auto","effortLevel":"high"}},
+                "language":"Chinese","attribution":{"commit":"test"}
+            })
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn git_attribution_accepts_boolean_and_preserves_custom_metadata() {
+        use serde_json::json;
+        for value in [
+            json!(false),
+            json!(true),
+            json!({"sessionUrl":false,"commit":"custom"}),
+        ] {
+            let mut settings = json!({"attribution": value});
+            merge_settings(
+                &mut settings,
+                json!({"attribution":{"commit":"","pr":""}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(settings["attribution"]["pr"], "");
+            merge_settings(
+                &mut settings,
+                json!({"attribution":{"commit":null,"pr":null}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            if value.is_boolean() {
+                assert_eq!(settings, json!({}));
+            } else {
+                assert_eq!(settings, json!({"attribution":{"sessionUrl":false}}));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_patches_never_replace_unreadable_or_invalid_config() {
+        let path =
+            std::env::temp_dir().join(format!("claudinal-settings-{}.json", uuid::Uuid::new_v4()));
+        for bad in ["{", "[]", "null", r#"{"modelSettings":"invalid"}"#] {
+            std::fs::write(&path, bad).unwrap();
+            let patch = serde_json::json!({"modelSettings":{"opus":{"effortLevel":"low"}}});
+            assert!(patch_settings_file(&path, patch.as_object().unwrap().clone()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn claude_cli_proxy_env_accepts_only_proxy_keys() {
         let mut env = std::collections::HashMap::new();
         env.insert("HTTPS_PROXY".into(), "http://proxy.local:8080".into());
@@ -3123,6 +3188,37 @@ mod tests {
         );
         assert!(vscode_path_arguments(&path, None, Some(7)).is_err());
         assert!(vscode_path_arguments(&path, Some(0), None).is_err());
+    }
+
+    #[test]
+    fn exact_filename_finds_deep_duplicates_without_changing_completion() {
+        let root = std::env::temp_dir().join(format!("claudinal-files-{}", uuid::Uuid::new_v4()));
+        let name = "RanchBookPanel.tsx";
+        for dir in [
+            "web/src/components/ranch",
+            "legacy/ui",
+            "node_modules/demo",
+            ".git",
+        ] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(name), "").unwrap();
+            std::fs::write(path.join(format!("{name}.bak")), "").unwrap();
+        }
+        let cwd = root.to_str().unwrap();
+        let found = project_files(cwd, name, true).unwrap();
+        assert_eq!(
+            found.iter().map(|f| &*f.rel).collect::<Vec<_>>(),
+            [
+                "legacy/ui/RanchBookPanel.tsx",
+                "web/src/components/ranch/RanchBookPanel.tsx"
+            ]
+        );
+        assert_eq!(project_files(cwd, name, false).unwrap().len(), 2);
+        assert!(project_files(cwd, "../RanchBookPanel.tsx", true)
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -4500,13 +4596,25 @@ pub struct FileMatch {
     pub is_dir: bool,
 }
 
-/// 在 cwd 下做浅扫（最多 500 项），按 prefix 模糊匹配文件名 / 相对路径。
-/// 跳过 .git / node_modules / target / dist 等。供 @ 文件补全使用。
+/// @ completion is shallow. Resolving a clicked filename needs exact matches at any depth.
 #[tauri::command]
-pub async fn list_files(cwd: String, prefix: String) -> Result<Vec<FileMatch>> {
-    let root = std::path::Path::new(&cwd);
+pub async fn list_files(
+    cwd: String,
+    prefix: String,
+    exact_name: Option<bool>,
+) -> Result<Vec<FileMatch>> {
+    tokio::task::spawn_blocking(move || project_files(&cwd, &prefix, exact_name.unwrap_or(false)))
+        .await
+        .map_err(|e| Error::Other(format!("查找项目文件失败: {e}")))?
+}
+
+fn project_files(cwd: &str, prefix: &str, exact: bool) -> Result<Vec<FileMatch>> {
+    let root = std::path::Path::new(cwd);
     if !root.is_dir() {
         return Err(Error::Other(format!("cwd not a directory: {cwd}")));
+    }
+    if exact && (root.parent().is_none() || prefix.is_empty() || prefix.contains(['/', '\\'])) {
+        return Ok(Vec::new());
     }
     let pat = prefix.trim().to_lowercase();
     let mut out: Vec<FileMatch> = Vec::new();
@@ -4532,12 +4640,41 @@ pub async fn list_files(cwd: String, prefix: String) -> Result<Vec<FileMatch>> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') && depth > 0 {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = file_type.is_dir() || (!exact && file_type.is_symlink() && path.is_dir());
+            if exact {
+                if is_dir {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if !entry
+                            .metadata()
+                            .is_ok_and(|meta| meta.file_attributes() & 0x400 == 0)
+                        {
+                            continue;
+                        }
+                    }
+                } else if !file_type.is_file()
+                    || !(name == prefix || cfg!(windows) && name.to_lowercase() == pat)
+                {
+                    continue;
+                }
+            } else if name.starts_with('.') && depth > 0 {
                 continue;
             }
-            let path = entry.path();
-            let is_dir = path.is_dir();
             if is_dir && skip_dirs.iter().any(|s| s == &name.as_str()) {
+                continue;
+            }
+            if is_dir && (exact || depth + 1 < MAX_DEPTH) {
+                stack.push((path.clone(), depth + 1));
+            }
+            if exact && is_dir {
                 continue;
             }
             let rel = path
@@ -4545,7 +4682,7 @@ pub async fn list_files(cwd: String, prefix: String) -> Result<Vec<FileMatch>> {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if pat.is_empty() || rel.to_lowercase().contains(&pat) {
+            if exact || pat.is_empty() || rel.to_lowercase().contains(&pat) {
                 out.push(FileMatch {
                     path: path.display().to_string(),
                     rel,
@@ -4554,9 +4691,6 @@ pub async fn list_files(cwd: String, prefix: String) -> Result<Vec<FileMatch>> {
                 if out.len() >= MAX_RESULTS {
                     break;
                 }
-            }
-            if is_dir && depth + 1 < MAX_DEPTH {
-                stack.push((path, depth + 1));
             }
         }
     }
@@ -5089,22 +5223,74 @@ pub async fn claude_settings_path_for(scope: String, cwd: Option<String>) -> Res
     Ok(p.display().to_string())
 }
 
-#[tauri::command]
-pub async fn read_claude_settings(scope: String, cwd: Option<String>) -> Result<Option<Value>> {
-    let path = claude_settings_path(&scope, cwd.as_deref())?;
-    if !path.is_file() {
-        return Ok(None);
+fn read_settings_object(path: &std::path::Path) -> Result<Option<Value>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let settings: Value = serde_json::from_str(&raw)?;
+    if !settings.is_object() {
+        return Err(Error::Other("settings.json 必须是 JSON 对象".into()));
     }
-    let raw = std::fs::read_to_string(&path)?;
-    let v: Value = serde_json::from_str(&raw)?;
-    Ok(Some(v))
+    Ok(Some(settings))
 }
 
 #[tauri::command]
-pub async fn write_claude_settings(scope: String, cwd: Option<String>, data: Value) -> Result<()> {
-    let path = claude_settings_path(&scope, cwd.as_deref())?;
-    let text = serde_json::to_string_pretty(&data)?;
-    atomic_write_str(&path, &text)
+pub async fn read_claude_settings(scope: String, cwd: Option<String>) -> Result<Option<Value>> {
+    read_settings_object(&claude_settings_path(&scope, cwd.as_deref())?)
+}
+
+// Settings pages own individual fields. Null removes a key and nested maps
+// preserve siblings written by the CLI or another page since the form opened.
+fn merge_settings(target: &mut Value, patch: Map<String, Value>) -> Result<()> {
+    let target = target
+        .as_object_mut()
+        .ok_or_else(|| Error::Other("无法合并非对象类型的设置".into()))?;
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                target.remove(&key);
+            }
+            Value::Object(children) => {
+                let nested = target
+                    .entry(key.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                // Claude Code accepts boolean attribution as well as the legacy object.
+                if key == "attribution" && nested.is_boolean() {
+                    *nested = Value::Object(Map::new());
+                }
+                merge_settings(nested, children)?;
+                if nested.as_object().is_some_and(Map::is_empty) {
+                    target.remove(&key);
+                }
+            }
+            _ => {
+                target.insert(key, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn patch_settings_file(path: &std::path::Path, patch: Map<String, Value>) -> Result<Value> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| Error::Other("配置文件写入锁异常".into()))?;
+    let mut current = read_settings_object(path)?.unwrap_or_else(|| Value::Object(Map::new()));
+    merge_settings(&mut current, patch)?;
+    atomic_write_str(path, &serde_json::to_string_pretty(&current)?)?;
+    Ok(current)
+}
+
+#[tauri::command]
+pub async fn patch_claude_settings(
+    scope: String,
+    cwd: Option<String>,
+    patch: Map<String, Value>,
+) -> Result<Value> {
+    patch_settings_file(&claude_settings_path(&scope, cwd.as_deref())?, patch)
 }
 
 /// CLAUDE.md 三 scope 路径解析。
@@ -5300,25 +5486,21 @@ pub async fn fetch_provider_models(
     input_format: String,
     use_full_url: bool,
     proxy_url: Option<String>,
+    no_proxy: Option<String>,
 ) -> Result<Vec<String>> {
     let urls = provider_models_urls(&request_url, &input_format, use_full_url)?;
     let token = api_key.trim();
     if token.is_empty() {
         return Err(Error::Other("apiKey required".into()));
     }
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
-    if let Some(proxy_url) = proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| Error::Other(format!("invalid proxy url: {}", error_chain(&e))))?;
-        builder = builder.proxy(proxy);
-    }
-    let client = builder
-        .build()
-        .map_err(|e| Error::Other(format!("http client: {e}")))?;
+    let client = crate::api_proxy::provider_client_builder(
+        &request_url,
+        proxy_url.as_deref().unwrap_or_default(),
+        no_proxy.as_deref().unwrap_or_default(),
+    )?
+    .timeout(std::time::Duration::from_secs(20))
+    .build()
+    .map_err(|e| Error::Other(format!("http client: {e}")))?;
     let mut errors = Vec::new();
     for url in urls {
         match fetch_provider_models_from_url(&client, &url, token, &auth_field, &input_format).await
@@ -6671,12 +6853,9 @@ pub async fn collab_list_flows(cwd: Option<String>) -> Result<Vec<crate::collab:
 #[tauri::command]
 pub async fn claude_capabilities(
     manager: State<'_, Manager>,
-    session_id: Option<String>,
     refresh: Option<bool>,
 ) -> Result<crate::proc::capabilities::CliCapabilities> {
-    manager
-        .refresh_capabilities(session_id.as_deref(), refresh.unwrap_or(false))
-        .await
+    manager.refresh_capabilities(refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]

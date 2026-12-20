@@ -20,7 +20,7 @@ export async function appRuntimeInfo(): Promise<AppRuntimeInfo> {
 }
 
 export type SpawnArgs = {
-  runtimeId?: string
+  runtimeId: string
   forkSession?: boolean
   resumeSessionAt?: string | null
   cwd: string
@@ -37,8 +37,6 @@ export type SpawnArgs = {
   collabProviderPaths?: Record<string, string> | null
   collabEnabledProviders?: string[] | null
   collabSettings?: CollabRuntimeSettings | null
-  fileCheckpointing?: boolean
-  forwardSubagentText?: boolean
   promptSuggestions?: boolean
   ultracode?: boolean
   enableWorkflows?: boolean
@@ -308,8 +306,9 @@ export async function listenClaudeCliCommandProgress(
   )
 }
 
-export async function spawnSession(args: SpawnArgs): Promise<string> {
-  return invoke<string>("spawn_session", args as Record<string, unknown>)
+/** Listeners use args.runtimeId before launch. The receipt belongs to that process. */
+export function spawnSession(args: SpawnArgs): Promise<CliCapabilities> {
+  return invoke("spawn_session", args)
 }
 
 export type ComputerUseTier = "view" | "click" | "full"
@@ -446,36 +445,23 @@ export async function resolvePermissionRequest(args: {
   })
 }
 
-/**
- * Typed input carries human origin; "guide_now" adds priority=now and
- * "guide_next" is read once running tool calls finish. Omitted means
- * app-generated input without human origin.
- */
-export type UserMessageDelivery = "followup" | "guide_next" | "guide_now"
-
-export async function sendUserMessage(
+export function sendUserMessage(
   sessionId: string,
   contentBlocks: Array<Record<string, unknown>>,
-  clientMessageId?: string,
-  delivery?: UserMessageDelivery
+  clientMessageId: string,
+  delivery: "followup" | "guide"
 ): Promise<void> {
   return invoke("send_user_message", { sessionId, contentBlocks, clientMessageId, delivery })
-}
-
-export async function sendSkillInvocation(
-  sessionId: string,
-  commandText: string
-): Promise<void> {
-  return invoke("send_skill_invocation", { sessionId, commandText })
 }
 
 export async function stopSession(sessionId: string): Promise<void> {
   return invoke("stop_session", { sessionId })
 }
 
-/** 软中断当前回合（CLI 原生 interrupt control_request），进程与会话保活；超时强杀走 stopSession。 */
-export async function interruptSession(sessionId: string): Promise<void> {
-  return invoke("interrupt_session", { sessionId })
+export type InterruptOutcome = { status: "interrupted"; cancelled: string[] } | { status: "stopped" }
+
+export function interruptSession(sessionId: string, cancelQueued: boolean): Promise<InterruptOutcome> {
+  return invoke("interrupt_session", { sessionId, cancelQueued })
 }
 
 export async function createDir(path: string): Promise<void> {
@@ -1345,9 +1331,10 @@ export interface FileMatch {
 
 export async function listFiles(
   cwd: string,
-  prefix: string
+  prefix: string,
+  exactName?: boolean
 ): Promise<FileMatch[]> {
-  return invoke<FileMatch[]>("list_files", { cwd, prefix })
+  return invoke<FileMatch[]>("list_files", { cwd, prefix, exactName })
 }
 
 export type SettingsScope = "global" | "project" | "project-local"
@@ -1369,16 +1356,13 @@ export async function readClaudeSettings(
   })
 }
 
-export async function writeClaudeSettings(
+/** Apply changed fields to the latest settings.json. A null leaf removes that key. */
+export function patchClaudeSettings(
   scope: SettingsScope,
-  data: Record<string, unknown>,
+  patch: Record<string, unknown>,
   cwd?: string
-): Promise<void> {
-  return invoke("write_claude_settings", {
-    scope,
-    cwd: cwd ?? null,
-    data
-  })
+): Promise<Record<string, unknown>> {
+  return invoke("patch_claude_settings", { scope, cwd: cwd ?? null, patch })
 }
 
 export type McpScope = "global" | "project"
@@ -1556,6 +1540,7 @@ export interface ProviderModelsRequest {
   inputFormat: string
   useFullUrl: boolean
   proxyUrl?: string | null
+  noProxy?: string
 }
 
 export async function fetchProviderModels(
@@ -1694,20 +1679,20 @@ export interface CliCapabilities {
   certification: string
   fingerprint: string
   evidence: Record<string, string>
-  interrupt: "supported" | "unsupported" | "unknown"
   subagentTextForwarding: "supported" | "unsupported" | "unknown"
   fileCheckpoints: "supported" | "unsupported" | "unknown"
   runtimeSettingsControl: "supported" | "unsupported" | "unknown"
   settingsProbeEvidence?: "metadata" | "version_hint"
   settingsProbeReason?: "confirmed" | "unsupported" | "timeout" | "invalid_response" | "limit_exceeded" | "launch_failed"
   independentUltracode: "supported" | "unsupported" | "unknown"
+  promptCacheTtl: "supported" | "unsupported" | "unknown"
   modelSettings: "supported" | "unsupported" | "unknown"
   autoCompactWindow: "supported" | "unsupported" | "unknown"
   headlessFastMode: "supported" | "unsupported" | "unknown"
   promptSuggestions: "supported" | "unsupported" | "unknown"
   contextUsageSummary: "supported" | "unsupported" | "unknown"
 }
-export function claudeCapabilities(sessionId?: string, refresh?: boolean): Promise<CliCapabilities> { return invoke("claude_capabilities", { sessionId, refresh }) }
+export function claudeCapabilities(refresh?: boolean): Promise<CliCapabilities> { return invoke("claude_capabilities", { refresh }) }
 
 export type PersistedEffort = "low" | "medium" | "high" | "xhigh"
 export interface SessionModelSettings {
@@ -1722,8 +1707,16 @@ export interface SessionSettingsPatch {
   fastMode?: boolean
   modelSettings?: Record<string, SessionModelSettings>
 }
+export interface SessionModel {
+  value: string
+  displayName?: string
+  resolvedModel?: string
+  supportsEffort?: boolean
+  supportedEffortLevels?: readonly string[]
+  supportsFastMode?: boolean
+}
 export interface SessionRuntimeSettings {
-  effective: SessionSettingsPatch & { fastModePerSessionOptIn?: boolean; maxEffortLevel?: PersistedEffort | "max"; autoCompactWindow?: number }
+  effective: SessionSettingsPatch & { model?: string; lockedEffortLevel?: PersistedEffort; fastModePerSessionOptIn?: boolean; maxEffortLevel?: PersistedEffort | "max"; autoCompactWindow?: number }
   /** Composer fields only; native env/auth/hooks and provider endpoints are excluded. */
   sources: { source: string; settings: SessionRuntimeSettings["effective"] }[]
   applied: {
@@ -1759,11 +1752,14 @@ export interface SessionRewindResult {
   /** Single-use, captured-runtime token; expires after 5 minutes or another input. */
   previewId?: string
 }
+export function getSessionModels(sessionId: string): Promise<SessionModel[]> {
+  return invoke("get_session_models", { sessionId })
+}
 export function getSessionRuntimeSettings(sessionId: string): Promise<SessionRuntimeSettings> {
   return invoke("get_session_runtime_settings", { sessionId })
 }
-export function applySessionRuntimeSettings(sessionId: string, settings: SessionSettingsPatch): Promise<SessionRuntimeSettings> {
-  return invoke("apply_session_runtime_settings", { sessionId, settings })
+export function applySessionRuntimeSettings(sessionId: string, settings: SessionSettingsPatch, model?: string): Promise<SessionRuntimeSettings> {
+  return invoke("apply_session_runtime_settings", { sessionId, settings, model })
 }
 /** Explicit summary never invokes the default/full per-category token-count API. */
 export function getSessionContextUsage(sessionId: string): Promise<SessionContextUsage> {

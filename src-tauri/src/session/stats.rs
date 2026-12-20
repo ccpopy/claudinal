@@ -7,8 +7,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
+use super::reader::projects_root;
 use super::store::{self, as_i64};
 use super::usage::{BillingUsage, UsageSources};
 
@@ -49,11 +50,6 @@ pub struct GlobalUsage {
     pub scan_errors: Vec<UsageScanError>,
     pub by_model: HashMap<String, ModelUsageAgg>,
     pub last_updated: i64,
-}
-
-fn projects_root() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| Error::Other("home dir not found".into()))?;
-    Ok(home.join(".claude").join("projects"))
 }
 
 /// 扫描 ~/.claude/projects/<encoded>/* 同时统计：

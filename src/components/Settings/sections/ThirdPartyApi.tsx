@@ -15,14 +15,13 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
-import { Breadcrumb, BreadcrumbItem, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
+import { confirm } from "@tauri-apps/plugin-dialog"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
 import {
@@ -34,7 +33,9 @@ import {
   buildClaudeRuntimeSettingsPreview,
   createThirdPartyApiProvider,
   deleteProviderApiKey,
+  loadThirdPartyApiStore,
   loadThirdPartyApiStoreAsync,
+  saveThirdPartyApiStore,
   maskSecret,
   OFFICIAL_PROVIDER_ID,
   providerModelInputOptions,
@@ -50,7 +51,7 @@ import {
   type ThirdPartyApiStore
 } from "@/lib/thirdPartyApi"
 import { subscribeSettingsBus } from "@/lib/settingsBus"
-import { formatProxyUrl, loadProxyAsync } from "@/lib/proxy"
+import { buildProxyEnv, loadProxyAsync } from "@/lib/proxy"
 import {
   SettingsCallout,
   SettingsCard,
@@ -141,14 +142,6 @@ function localProxyRequirementText(provider: ThirdPartyApiProvider): string | nu
   return null
 }
 
-function providerExists(store: ThirdPartyApiStore, id: string | null) {
-  if (!id) return false
-  return (
-    id === OFFICIAL_PROVIDER_ID ||
-    store.providers.some((provider) => provider.id === id)
-  )
-}
-
 function isValidCchSeed(value: string): boolean {
   const seed = value.trim()
   if (!seed) return false
@@ -189,9 +182,6 @@ export function ThirdPartyApi() {
     activeProviderId: OFFICIAL_PROVIDER_ID,
     providers: []
   })
-  const [selectedProviderId, setSelectedProviderId] = useState<string>(
-    OFFICIAL_PROVIDER_ID
-  )
   const [editor, setEditor] = useState<ProviderEditorState | null>(null)
   const [filePath, setFilePath] = useState("")
   const [dirty, setDirty] = useState(false)
@@ -199,30 +189,20 @@ export function ThirdPartyApi() {
   const [loading, setLoading] = useState(false)
   const [modelsLoading, setModelsLoading] = useState(false)
   const [showKey, setShowKey] = useState(false)
-  const activeProvider = useMemo(
-    () => store.providers.find((p) => p.id === store.activeProviderId) ?? null,
-    [store]
-  )
-  const activeConfig = activeProvider
-    ? { ...activeProvider, enabled: true }
-    : createThirdPartyApiProvider()
   const editorConfig = editor?.provider ?? null
   const activeOfficial = store.activeProviderId === OFFICIAL_PROVIDER_ID
   const hasLegacyKey = useMemo(
     () => store.providers.some((p) => p.legacyApiKey),
     [store]
   )
-  const dirtyRef = useRef(dirty)
   const editorRef = useRef(editor)
+  const jsonField = useRef<HTMLTextAreaElement>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const nextStore = await loadThirdPartyApiStoreAsync()
       setStore(nextStore)
-      setSelectedProviderId(nextStore.activeProviderId)
-      setEditor(null)
-      setDirty(false)
       const path = await claudeSettingsPath("global")
       setFilePath(path)
     } catch (e) {
@@ -237,14 +217,12 @@ export function ThirdPartyApi() {
   }, [load])
 
   useEffect(() => {
-    dirtyRef.current = dirty
     editorRef.current = editor
-  }, [dirty, editor])
+  }, [editor])
 
   useEffect(() => {
     return subscribeSettingsBus("thirdPartyApi", () => {
-      if (dirtyRef.current || editorRef.current) return
-      void load()
+      if (!editorRef.current) void load()
     })
   }, [load])
 
@@ -288,25 +266,10 @@ export function ThirdPartyApi() {
     setDirty(true)
   }
 
-  const persistStore = async (next: ThirdPartyApiStore) => {
-    setStore(next)
-    const result = await saveThirdPartyApiStoreAsync(next)
-    setDirty(false)
-    setSelectedProviderId((id) =>
-      providerExists(next, id) ? id : next.activeProviderId
-    )
-    return result
-  }
-
-  const selectProvider = (id: string) => {
-    setSelectedProviderId(id)
-  }
-
   const editProvider = (id: string) => {
     if (id === OFFICIAL_PROVIDER_ID) return
     const provider = store.providers.find((p) => p.id === id)
     if (!provider) return
-    setSelectedProviderId(id)
     setShowKey(false)
     setEditor({
       mode: "edit",
@@ -320,7 +283,6 @@ export function ThirdPartyApi() {
     const provider = createThirdPartyApiProvider({
       enabled: true
     })
-    setSelectedProviderId(provider.id)
     setShowKey(false)
     setEditor({
       mode: "new",
@@ -330,21 +292,30 @@ export function ThirdPartyApi() {
     setDirty(false)
   }
 
-  const removeProvider = async (id: string) => {
-    const providers = store.providers.filter((p) => p.id !== id)
-    const activeProviderId =
-      store.activeProviderId === id
-        ? providers[0]?.id ?? OFFICIAL_PROVIDER_ID
-        : store.activeProviderId
-    await deleteProviderApiKey(id)
-    await persistStore({ activeProviderId, providers })
-    setSelectedProviderId((cur) => (cur === id ? activeProviderId : cur))
-    setEditor((cur) => (cur?.originalId === id ? null : cur))
+  const removeProvider = async (provider: ThirdPartyApiProvider) => {
+    const { id, providerName } = provider
+    const active = id === store.activeProviderId
+    if (!await confirm(`删除「${providerName}」及其密钥？${active ? "下次发送将恢复使用 Claude 官方。" : ""}`,
+      { title: "删除供应商", kind: "warning", okLabel: "删除", cancelLabel: "取消" })) return
+    setSaving(true)
+    try {
+      const current = loadThirdPartyApiStore()
+      saveThirdPartyApiStore({
+        activeProviderId: current.activeProviderId === id ? OFFICIAL_PROVIDER_ID : current.activeProviderId,
+        providers: current.providers.filter((p) => p.id !== id)
+      })
+      await deleteProviderApiKey(id).catch((error) => toast.warning(`供应商已移除，但系统密钥未删除：${String(error)}`))
+    } catch (error) {
+      toast.error(`删除失败：${String(error)}`)
+    } finally {
+      setSaving(false)
+    }
   }
 
-  const closeEditor = () => {
+  const closeEditor = async () => {
+    if (saving) return
+    if (dirty && !await confirm("放弃未保存的供应商设置？", { okLabel: "放弃", cancelLabel: "继续编辑" })) return
     setEditor(null)
-    setSelectedProviderId((id) => (providerExists(store, id) ? id : store.activeProviderId))
     setShowKey(false)
     setDirty(false)
   }
@@ -355,7 +326,7 @@ export function ThirdPartyApi() {
     if (stored === "localstorage") {
       toast.warning("API Key 暂存为明文", {
         description:
-          "系统钥匙串当前不可用，密钥写回了 localStorage 明文；可在系统中恢复钥匙串后再保存一次自动迁移。"
+          "系统钥匙串恢复后，重新保存该供应商即可加密。"
       })
     } else {
       toast.success("第三方 API 配置已保存")
@@ -363,66 +334,40 @@ export function ThirdPartyApi() {
   }
 
   const saveLocal = async () => {
-    if (editor) {
-      const provider = createThirdPartyApiProvider(editor.provider)
-      if (!provider.providerName.trim()) {
-        toast.error("请填写供应商名称")
-        return
-      }
-      if (!validate(provider)) return
-      const providers =
-        editor.mode === "new"
-          ? [...store.providers, provider]
-          : store.providers.map((p) =>
-              p.id === editor.originalId ? provider : p
-            )
-      const next = {
-        activeProviderId: providerExists({ ...store, providers }, store.activeProviderId)
-          ? store.activeProviderId
-          : OFFICIAL_PROVIDER_ID,
-        providers
-      }
-      setSaving(true)
-      try {
-        const result = await saveThirdPartyApiStoreAsync(next)
-        // saveThirdPartyApiStoreAsync 内部已经把密钥从 localStorage 抹掉，
-        // 这里重新读 store 以拿到同步状态下的 provider（apiKey 字段已清空）。
-        const refreshed = await loadThirdPartyApiStoreAsync()
-        setStore(refreshed)
-        setSelectedProviderId(provider.id)
-        const refreshedProvider =
-          refreshed.providers.find((p) => p.id === provider.id) ?? provider
-        setEditor({
-          mode: "edit",
-          originalId: provider.id,
-          provider: refreshedProvider
-        })
-        setDirty(false)
-        announceSaveResult(result.stored)
-      } catch (e) {
-        toast.error(`保存失败: ${String(e)}`)
-      } finally {
-        setSaving(false)
-      }
+    if (!editor) return
+    const provider = createThirdPartyApiProvider(editor.provider)
+    if (!provider.providerName.trim()) {
+      toast.error("请填写供应商名称")
       return
     }
+    if (!validate(provider)) return
     setSaving(true)
     try {
-      const result = await saveThirdPartyApiStoreAsync(store)
+      const current = loadThirdPartyApiStore()
+      if (editor.mode === "new") current.providers.push(provider)
+      else {
+        const index = current.providers.findIndex((p) => p.id === editor.originalId)
+        if (index < 0) throw new Error("供应商已被删除，请重新打开列表")
+        current.providers[index] = provider
+      }
+      // A key read when the editor opened must never be downgraded by a later metadata edit.
+      const original = store.providers.find((p) => p.id === provider.id)
+      const writeKey = !original || original.legacyApiKey || original.apiKey !== provider.apiKey
+      const result = writeKey ? await saveThirdPartyApiStoreAsync(current, provider.id) : saveThirdPartyApiStore(current)
+      const refreshed = await loadThirdPartyApiStoreAsync()
+      setStore(refreshed)
+      setEditor({ mode: "edit", originalId: provider.id, provider: refreshed.providers.find((p) => p.id === provider.id) ?? provider })
       setDirty(false)
-      announceSaveResult(result.stored)
+      setShowKey(false)
+      announceSaveResult(result?.stored ?? "empty")
     } catch (e) {
-      toast.error(`保存失败: ${String(e)}`)
+      toast.error(`保存失败：${String(e)}`)
     } finally {
       setSaving(false)
     }
   }
 
-  const validate = (
-    target: ThirdPartyApiProvider,
-    official = false
-  ): boolean => {
-    if (official) return true
+  const validate = (target: ThirdPartyApiProvider): boolean => {
     if (!trimApiUrl(target.requestUrl)) {
       toast.error("请填写请求地址")
       return false
@@ -434,6 +379,9 @@ export function ThirdPartyApi() {
     try {
       buildClaudeRuntimeSettingsPreview(target)
     } catch (error) {
+      const details = jsonField.current?.closest("details")
+      if (details) details.open = true
+      jsonField.current?.focus()
       toast.error(String(error))
       return false
     }
@@ -456,81 +404,38 @@ export function ThirdPartyApi() {
     return true
   }
 
-  const activateProvider = async (providerId: string) => {
-    setSaving(true)
+  const activateProvider = (providerId: string) => {
     try {
-      if (providerId === OFFICIAL_PROVIDER_ID) {
-        await persistStore({ ...store, activeProviderId: OFFICIAL_PROVIDER_ID })
-        setSelectedProviderId(OFFICIAL_PROVIDER_ID)
-        toast.success("已恢复 Claude 官方，新会话不会注入第三方 API")
-        return
+      const current = loadThirdPartyApiStore()
+      if (providerId !== OFFICIAL_PROVIDER_ID) {
+        const target = store.providers.find((p) => p.id === providerId)
+        if (!target || !current.providers.some((p) => p.id === providerId)) throw new Error("找不到供应商")
+        if (!validate(target)) return
       }
-
-      const refreshed = await loadThirdPartyApiStoreAsync()
-      const target = refreshed.providers.find((provider) => provider.id === providerId)
-      if (!target) {
-        toast.error("找不到要应用的供应商")
-        return
-      }
-      if (!validate(target)) return
-
-      await persistStore({ ...refreshed, activeProviderId: providerId })
-      setSelectedProviderId(providerId)
-      toast.success("已启用该供应商，新会话会使用运行时配置")
+      saveThirdPartyApiStore({ ...current, activeProviderId: providerId })
     } catch (e) {
-      toast.error(`应用失败: ${String(e)}`)
-    } finally {
-      setSaving(false)
+      toast.error(`切换失败：${String(e)}`)
     }
   }
 
   const loadModels = async () => {
     if (!editorConfig) return
     if (!validate(editorConfig)) return
-    const originalId = editor?.originalId ?? null
     setModelsLoading(true)
     try {
-      const proxy = await loadProxyAsync().catch(() => null)
-      const proxyUrl =
-        proxy?.enabled && proxy.host && proxy.port ? formatProxyUrl(proxy) : null
+      const proxy = buildProxyEnv(await loadProxyAsync())
       const list = await fetchProviderModels({
         requestUrl: editorConfig.requestUrl,
         apiKey: editorConfig.apiKey,
         authField: editorConfig.authField,
         inputFormat: editorConfig.inputFormat,
         useFullUrl: editorConfig.useFullUrl,
-        proxyUrl
+        proxyUrl: proxy.HTTPS_PROXY,
+        noProxy: proxy.NO_PROXY
       })
-      setEditor((cur) =>
-        cur
-          ? {
-              ...cur,
-              provider: {
-                ...cur.provider,
-                availableModels: list
-              }
-            }
-          : cur
-      )
-      if (originalId) {
-        const nextStore = {
-          ...store,
-          providers: store.providers.map((provider) =>
-            provider.id === originalId
-              ? { ...provider, availableModels: list }
-              : provider
-          )
-        }
-        setStore(nextStore)
-        // availableModels 列表无密钥，安全；走 async 写入会顺带把 apiKey 同步到 keychain。
-        await saveThirdPartyApiStoreAsync(nextStore)
-      }
-      setDirty(true)
-      toast.success(
-        originalId
-          ? `已获取并缓存 ${list.length} 个模型`
-          : `已获取 ${list.length} 个模型，保存供应商后缓存`
-      )
+      if (editorRef.current !== editor) return
+      update({ availableModels: list })
+      toast.success(`已获取 ${list.length} 个模型，保存后生效`)
     } catch (e) {
       toast.error(`获取模型列表失败: ${String(e)}`)
     } finally {
@@ -539,27 +444,18 @@ export function ThirdPartyApi() {
   }
 
   const preview = useMemo(() => {
-    const target = editorConfig ?? activeConfig
+    if (!editorConfig) return ""
     try {
       return JSON.stringify(
-        maskRuntimeSettingsValue(buildClaudeRuntimeSettingsPreview(target)),
+        maskRuntimeSettingsValue(buildClaudeRuntimeSettingsPreview(editorConfig)),
         null,
         2
       )
     } catch (error) {
       return `配置错误：${String(error)}`
     }
-  }, [activeConfig, editorConfig])
+  }, [editorConfig])
 
-  const activeTitle = activeOfficial
-    ? "Claude CLI 官方登录"
-    : activeProvider?.providerName.trim() || "未命名供应商"
-  const activeSubtitle = activeOfficial
-    ? "使用 claude CLI 自身的 OAuth、API Key 与 settings.json"
-    : activeProvider?.models.mainModel.trim() ||
-      activeProvider?.requestUrl.trim() ||
-      "第三方 API"
-  const editorTitle = editorConfig?.providerName.trim() || "未命名供应商"
   const requestPlaceholder = editorConfig
     ? requestUrlPlaceholder(editorConfig.inputFormat, editorConfig.useFullUrl)
     : ANTHROPIC_API_BASE_URL
@@ -602,33 +498,13 @@ export function ThirdPartyApi() {
     return (
       <div className="flex-1 min-h-0 flex flex-col">
         <div className="px-8 pt-8 pb-4 shrink-0">
-          <div className="flex items-center gap-3 text-sm text-muted-foreground">
-            <button
-              type="button"
-              onClick={closeEditor}
-              className="inline-flex items-center gap-1 rounded-sm text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <ArrowLeft className="size-3.5" />
-              返回
-            </button>
-            <Breadcrumb>
-              <BreadcrumbItem onClick={closeEditor}>第三方 API</BreadcrumbItem>
-              <BreadcrumbSeparator />
-              <BreadcrumbItem current>
-                {editor.mode === "new" ? "新增供应商" : editorTitle}
-              </BreadcrumbItem>
-            </Breadcrumb>
-          </div>
-          <div className="mt-4 flex items-start justify-between gap-3">
-            <div>
-              <h2 className="text-xl font-semibold flex items-center gap-2">
-                <Key className="size-5" />
-                {editor.mode === "new" ? "新增供应商" : "编辑供应商"}
-              </h2>
-              <p className="text-sm text-muted-foreground mt-1">
-                {editorTitle}
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="flex items-center gap-2 text-xl font-semibold">
+              <Button size="icon" variant="ghost" onClick={closeEditor} aria-label="返回供应商列表" disabled={saving}>
+                <ArrowLeft />
+              </Button>
+              {editor.mode === "new" ? "新增供应商" : "编辑供应商"}
+            </h2>
             {editor.originalId === store.activeProviderId && <CurrentBadge />}
           </div>
         </div>
@@ -637,9 +513,10 @@ export function ThirdPartyApi() {
           <div className="space-y-6 px-8 pb-6 pt-2">
             <SettingsCard>
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                <StackField label="供应商名称">
+                <StackField label="供应商名称" htmlFor="provider-providerName">
                   <Input
-                    value={editorConfig.providerName}
+                    id="provider-providerName"
+                  value={editorConfig.providerName}
                     onChange={(e) =>
                       update({ providerName: e.target.value })
                     }
@@ -647,9 +524,10 @@ export function ThirdPartyApi() {
                     disabled={loading || saving}
                   />
                 </StackField>
-                <StackField label="备注">
+                <StackField label="备注" htmlFor="provider-remark">
                   <Input
-                    value={editorConfig.remark}
+                    id="provider-remark"
+                  value={editorConfig.remark}
                     onChange={(e) => update({ remark: e.target.value })}
                     placeholder="Claude API"
                     disabled={loading || saving}
@@ -657,9 +535,10 @@ export function ThirdPartyApi() {
                 </StackField>
               </div>
 
-              <StackField label="官网链接">
+              <StackField label="官网链接" htmlFor="provider-officialUrl">
                 <Input
-                  value={editorConfig.officialUrl}
+                  id="provider-officialUrl"
+                value={editorConfig.officialUrl}
                   onChange={(e) => update({ officialUrl: e.target.value })}
                   placeholder={ANTHROPIC_DOC_URL}
                   className="font-mono text-xs"
@@ -667,11 +546,12 @@ export function ThirdPartyApi() {
                 />
               </StackField>
 
-              <StackField label="API Key">
+              <StackField label="API Key" htmlFor="provider-apiKey">
                 <div className="relative">
                   <Input
                     type={showKey ? "text" : "password"}
-                    value={editorConfig.apiKey}
+                    id="provider-apiKey"
+                  value={editorConfig.apiKey}
                     onChange={(e) => update({ apiKey: e.target.value })}
                     className="no-native-password-reveal font-mono text-xs pr-10"
                     autoComplete="off"
@@ -693,30 +573,26 @@ export function ThirdPartyApi() {
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-3">
-                  <Label className="text-sm font-medium">请求地址</Label>
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <span>完整端点 URL</span>
-                    <Switch
+                  <Label className="text-sm font-medium" htmlFor="provider-url">请求地址</Label>
+                  <Label htmlFor="provider-full-url" className="flex items-center gap-2 text-xs text-muted-foreground">
+                    完整端点 URL
+                    <Checkbox id="provider-full-url"
                       checked={editorConfig.useFullUrl}
                       onCheckedChange={(useFullUrl) =>
-                        update({ useFullUrl })
+                        update({ useFullUrl: useFullUrl === true })
                       }
                       disabled={loading || saving}
                     />
-                  </div>
+                  </Label>
                 </div>
                 <Input
+                  id="provider-url"
                   value={editorConfig.requestUrl}
                   onChange={(e) => update({ requestUrl: e.target.value })}
                   placeholder={requestPlaceholder}
                   className="font-mono text-xs"
                   disabled={loading || saving}
                 />
-                {editorConfig.inputFormat === "anthropic" && (
-                  <SettingsCallout tone="warn">
-                    默认填写基础地址（如 {ANTHROPIC_API_BASE_URL}）。如需直接指向 messages 端点，请打开「完整端点 URL」。
-                  </SettingsCallout>
-                )}
               </div>
             </SettingsCard>
 
@@ -724,6 +600,7 @@ export function ThirdPartyApi() {
               <SettingsCardTitle>协议映射</SettingsCardTitle>
               <Row label="输入格式">
                 <Select
+                  aria-label="输入格式"
                   value={editorConfig.inputFormat}
                   onChange={(e) =>
                     update({
@@ -738,6 +615,7 @@ export function ThirdPartyApi() {
               {editorConfig.inputFormat === "anthropic" && (
                 <Row label="认证字段">
                   <Select
+                    aria-label="认证字段"
                     value={editorConfig.authField}
                     onChange={(e) =>
                       update({
@@ -757,13 +635,10 @@ export function ThirdPartyApi() {
                       htmlFor="third-party-local-proxy"
                       className="text-sm font-medium"
                     >
-                      通过 Claudinal 本地转发代理
+                      通过 Claudinal 本地转发
                     </Label>
-                    <div className="text-xs leading-relaxed text-muted-foreground">
-                      关闭时等价于给 claude CLI 注入 ANTHROPIC_BASE_URL 和鉴权环境变量；开启时由 Claudinal 转发并可转换或改写请求体。
-                    </div>
                   </div>
-                  <Switch
+                  <Checkbox
                     id="third-party-local-proxy"
                     checked={editorUsesLocalProxy}
                     disabled={loading || saving || editorRequiresLocalProxy}
@@ -781,9 +656,7 @@ export function ThirdPartyApi() {
             <SettingsCard>
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <SettingsCardTitle description="映射到 Claude Code 官方环境变量，新会话启动时注入。">
-                    使用模型
-                  </SettingsCardTitle>
+                  <SettingsCardTitle>模型映射</SettingsCardTitle>
                 </div>
                 <Button
                   variant="outline"
@@ -792,18 +665,11 @@ export function ThirdPartyApi() {
                   disabled={loading || saving || modelsLoading}
                 >
                   <Download className={modelsLoading ? "animate-pulse" : ""} />
-                  获取模型列表
+                  {modelsLoading ? "获取中…" : "获取模型列表"}
                 </Button>
               </div>
 
-              <SettingsHint>
-                列表会缓存到当前供应商。角色映射用于 Composer 的 Sonnet / Opus / Haiku 选择；新会话启动前会解析成这里填写的实际请求模型。
-              </SettingsHint>
-              {cachedModelCount > 0 && (
-                <div className="text-[12px] text-muted-foreground">
-                  已缓存 {cachedModelCount} 个模型，点击输入框可从列表中选择，也可以手动输入。
-                </div>
-              )}
+              {cachedModelCount > 0 && <SettingsHint>{cachedModelCount} 个可选模型</SettingsHint>}
 
               {/* 不能 overflow-hidden：ModelInput 的建议下拉是 absolute 定位，会被裁掉；表头单独补顶部圆角 */}
               <div className="rounded-lg border">
@@ -817,8 +683,10 @@ export function ThirdPartyApi() {
                     key={row.role}
                     className="grid grid-cols-[8rem_minmax(0,1fr)_7rem] items-center gap-3 border-b px-3 py-2 last:border-b-0"
                   >
-                    <div className="text-sm font-medium">{row.label}</div>
+                    <Label htmlFor={row.modelKey} className="text-sm font-medium">{row.label}</Label>
                     <ModelInput
+                      id={row.modelKey}
+                      disabled={saving}
                       value={editorConfig.models[row.modelKey]}
                       onChange={(value) =>
                         updateModels({
@@ -833,34 +701,28 @@ export function ThirdPartyApi() {
               </div>
 
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                <ModelField
-                  label="默认兜底模型（ANTHROPIC_MODEL）"
-                  value={editorConfig.models.mainModel}
-                  onChange={(mainModel) => updateModels({ mainModel })}
-                  options={editorModelOptions}
-                />
-                <ModelField
-                  label="子代理模型（CLAUDE_CODE_SUBAGENT_MODEL）"
-                  value={editorConfig.models.subagentModel}
-                  onChange={(subagentModel) => updateModels({ subagentModel })}
-                  options={editorModelOptions}
-                />
+                <StackField label="默认模型" htmlFor="provider-model">
+                  <ModelInput id="provider-model" disabled={saving} value={editorConfig.models.mainModel}
+                    onChange={(mainModel) => updateModels({ mainModel })} options={editorModelOptions} />
+                </StackField>
+                <StackField label="子智能体模型" htmlFor="provider-agent">
+                  <ModelInput id="provider-agent" disabled={saving} value={editorConfig.models.subagentModel}
+                    onChange={(subagentModel) => updateModels({ subagentModel })} options={editorModelOptions} />
+                </StackField>
               </div>
             </SettingsCard>
 
             <SettingsCard>
               <div>
-                <SettingsCardTitle description="通过 --settings 注入到本供应商的新会话。">
-                  Claude settings 覆盖
-                </SettingsCardTitle>
+                <SettingsCardTitle>会话选项</SettingsCardTitle>
               </div>
               <div className="space-y-3 rounded-md border bg-muted/40 px-3 py-3">
                 <RuntimeOption
                   id="third-party-cache-hit-optimization"
                   checked={editorConfig.cacheHitOptimizationEnabled}
                   disabled={loading || saving}
-                  label="提升第三方缓存命中率"
-                  description="写入 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 与 CLAUDE_CODE_ATTRIBUTION_HEADER=0，减少归属提示块和非必要流量对第三方网关缓存的影响。"
+                  label="优化提示缓存"
+                  description="关闭非必要流量和请求归属标识。"
                   onCheckedChange={(cacheHitOptimizationEnabled) =>
                     update({ cacheHitOptimizationEnabled })
                   }
@@ -869,8 +731,8 @@ export function ThirdPartyApi() {
                   id="third-party-enable-prompt-caching-1h"
                   checked={editorConfig.enablePromptCaching1h}
                   disabled={loading || saving}
-                  label="启用 1 小时 Prompt Cache"
-                  description="写入 ENABLE_PROMPT_CACHING_1H=1，请求 1 小时缓存 TTL；API 计费场景下缓存写入费率可能更高。"
+                  label="请求 1 小时缓存"
+                  description="可能增加缓存写入费用。"
                   onCheckedChange={(enablePromptCaching1h) =>
                     update({ enablePromptCaching1h })
                   }
@@ -912,8 +774,8 @@ export function ThirdPartyApi() {
                     id="third-party-disable-telemetry"
                     checked={editorConfig.disableTelemetry}
                     disabled={loading || saving}
-                    label="单独禁用遥测"
-                    description="写入 DISABLE_TELEMETRY=1；如果上方缓存命中率优化已开启，CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 已经包含这个效果。"
+                    label="禁用遥测"
+                    description={editorConfig.cacheHitOptimizationEnabled ? "缓存优化已包含此项。" : undefined}
                     onCheckedChange={(disableTelemetry) =>
                       update({ disableTelemetry })
                     }
@@ -923,7 +785,6 @@ export function ThirdPartyApi() {
                     checked={editorConfig.hideAiAttribution}
                     disabled={loading || saving}
                     label="隐藏 AI 署名"
-                    description="写入空的 attribution.commit 与 attribution.pr，只影响本供应商启动的新会话。"
                     onCheckedChange={(hideAiAttribution) =>
                       update({ hideAiAttribution })
                     }
@@ -932,8 +793,7 @@ export function ThirdPartyApi() {
                     id="third-party-agent-teams"
                     checked={editorConfig.agentTeamsEnabled}
                     disabled={loading || saving}
-                    label="启用 Teammates 模式"
-                    description="写入 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1，显示方式保留 Claude Code 默认的 teammateMode。"
+                    label="智能体团队（Teammates）"
                     onCheckedChange={(agentTeamsEnabled) =>
                       update({ agentTeamsEnabled })
                     }
@@ -943,7 +803,7 @@ export function ThirdPartyApi() {
                     checked={editorConfig.toolSearchEnabled}
                     disabled={loading || saving}
                     label="启用 Tool Search"
-                    description="写入 ENABLE_TOOL_SEARCH=true；仅在第三方网关支持 tool_reference 时开启。"
+                    description="需要网关支持 tool_reference。"
                     onCheckedChange={(toolSearchEnabled) =>
                       update({ toolSearchEnabled })
                     }
@@ -953,7 +813,7 @@ export function ThirdPartyApi() {
                     checked={editorConfig.context1mBetaEnabled}
                     disabled={loading || saving}
                     label="注入 1M 上下文标志"
-                    description="中转商要求请求显式启用 1M 上下文时开启：对声明了 1M 支持的模型，转发时在 anthropic-beta 头补 context-1m-2025-08-07；开启后该供应商会话强制走本地代理转发。"
+                    description="仅适用于已声明支持 1M 的模型，将启用本地转发。"
                     onCheckedChange={(context1mBetaEnabled) =>
                       update({ context1mBetaEnabled })
                     }
@@ -963,45 +823,47 @@ export function ThirdPartyApi() {
                     checked={editorConfig.maxThinkingEnabled}
                     disabled={loading || saving}
                     label="最大强度思考"
-                    description="写入 CLAUDE_CODE_EFFORT_LEVEL=max；由 Claude Code 按当前模型支持情况决定是否生效。"
+                    description="仅对支持该档位的模型生效。"
                     onCheckedChange={(maxThinkingEnabled) =>
                       update({ maxThinkingEnabled })
                     }
                   />
                 </div>
               </div>
-              <Textarea
-                value={editorConfig.runtimeSettingsJson}
-                onChange={(e) => update({ runtimeSettingsJson: e.target.value })}
-                placeholder={`{\n  "model": "opus[1m]",\n  "alwaysThinkingEnabled": true\n}`}
-                className="min-h-32 font-mono text-xs"
-                disabled={loading || saving}
-              />
-              <SettingsHint>
-                env 字段仅用于追加自定义环境变量。ANTHROPIC_*、CLAUDINAL_PROXY_* 及 API Key 由上方字段统一管理。
-              </SettingsHint>
+              <details className="space-y-3 border-t pt-3">
+                <summary className="cursor-pointer text-sm font-medium">自定义 JSON</summary>
+                <Textarea
+                  ref={jsonField}
+                  aria-label="自定义 JSON"
+                  value={editorConfig.runtimeSettingsJson}
+                  onChange={(e) => update({ runtimeSettingsJson: e.target.value })}
+                  placeholder={`{\n  "model": "opus[1m]",\n  "alwaysThinkingEnabled": true\n}`}
+                  className="min-h-32 font-mono text-xs"
+                  disabled={loading || saving}
+                />
+                <SettingsHint>
+                  env 可添加自定义变量。ANTHROPIC_*、CLAUDINAL_PROXY_* 和 API Key 由上方字段管理。
+                </SettingsHint>
+              </details>
             </SettingsCard>
 
-            <section className="rounded-lg border bg-muted/40 p-5 space-y-3">
-              <SettingsCardTitle>Claude 运行时 settings 预览</SettingsCardTitle>
+            <details className="space-y-3 rounded-lg border bg-muted/40 p-4">
+              <summary className="cursor-pointer text-sm font-medium">配置预览</summary>
               <pre className="max-h-64 overflow-auto rounded-md bg-background border p-3 text-xs font-mono leading-relaxed">
                 {preview}
               </pre>
-            </section>
+            </details>
           </div>
         </ScrollArea>
 
         <div className="px-8 py-4 shrink-0 flex items-center gap-2 border-t">
-          <Button type="button" variant="outline" onClick={closeEditor}>
-            返回列表
-          </Button>
           <Button
             type="button"
             onClick={saveLocal}
             disabled={!dirty || loading || saving}
           >
             <Save />
-            保存供应商
+            {saving ? "保存中…" : "保存供应商"}
           </Button>
           {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
         </div>
@@ -1018,7 +880,7 @@ export function ThirdPartyApi() {
             第三方 API
           </h2>
           <p className="text-sm text-muted-foreground mt-1">
-            保存供应商参数；启用后只影响 Claudinal 新会话，不写入全局 settings.json。
+            切换后从下次发送生效。
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -1048,27 +910,13 @@ export function ThirdPartyApi() {
       <ScrollArea className="flex-1 min-h-0">
         <div className="px-8 pb-6 pt-2 w-full space-y-6">
           <SettingsCard className="space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <SettingsCardTitle description="管理可用供应商；启用后，新启动会话会使用本供应商的运行时配置。">
-                  供应商列表
-                </SettingsCardTitle>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-xs">
-              <div className="min-w-0">
-                <span className="text-muted-foreground">Claude 当前映射：</span>
-                <span className="font-medium">{activeTitle}</span>
-                <span className="text-muted-foreground"> · {activeSubtitle}</span>
-              </div>
-            </div>
             {hasLegacyKey && (
               <SettingsCallout tone="warn">
-                部分供应商的 API Key 以明文存储（钥匙串不可用或上次保存失败）。请重新打开并保存这些供应商，将密钥写入系统钥匙串。
+                部分密钥仍为明文。系统钥匙串可用后，重新保存对应供应商即可迁移。
               </SettingsCallout>
             )}
             <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={addProvider}>
+              <Button variant="outline" size="sm" onClick={addProvider} disabled={loading || saving}>
                 <Plus />
                 新增供应商
               </Button>
@@ -1076,12 +924,10 @@ export function ThirdPartyApi() {
             <div className="space-y-3">
               <ProviderCard
                 title="Claude CLI 官方登录"
-                subtitle="直接使用 claude CLI 自身的 OAuth、API Key 与 settings.json，不注入第三方 API"
+                subtitle="使用 Claude Code 自身的登录与配置"
                 active={activeOfficial}
-                selected={selectedProviderId === OFFICIAL_PROVIDER_ID}
-                onSelect={() => setSelectedProviderId(OFFICIAL_PROVIDER_ID)}
                 onApply={() => activateProvider(OFFICIAL_PROVIDER_ID)}
-                applyLabel={activeOfficial ? "重新启用" : "使用官方"}
+                applyLabel="使用官方"
                 busy={loading || saving}
                 initials="CLI"
               />
@@ -1089,9 +935,6 @@ export function ThirdPartyApi() {
                 <SettingsEmptyState>
                   <Key className="mb-3 size-6 text-muted-foreground" />
                   <div className="text-sm font-medium">还没有第三方供应商</div>
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    点击“新增供应商”后再填写并保存供应商配置。
-                  </div>
                 </SettingsEmptyState>
               ) : (
                 store.providers.map((provider) => (
@@ -1105,17 +948,11 @@ export function ThirdPartyApi() {
                       "第三方 API"
                     }
                     active={store.activeProviderId === provider.id}
-                    selected={selectedProviderId === provider.id}
-                    onSelect={() => selectProvider(provider.id)}
                     onApply={() => activateProvider(provider.id)}
-                    applyLabel={
-                      store.activeProviderId === provider.id
-                        ? "重新启用"
-                        : "启用"
-                    }
+                    applyLabel="启用"
                     busy={loading || saving}
                     onEdit={() => editProvider(provider.id)}
-                    onRemove={() => removeProvider(provider.id)}
+                    onRemove={() => removeProvider(provider)}
                   />
                 ))
               )}
@@ -1125,27 +962,22 @@ export function ThirdPartyApi() {
         </div>
       </ScrollArea>
 
-      <div className="px-8 py-4 shrink-0 flex items-center gap-2">
-        <Button onClick={saveLocal} disabled={!dirty || loading || saving}>
-          <Save />
-          保存供应商配置
-        </Button>
-        {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
-      </div>
     </div>
   )
 }
 
 function StackField({
   label,
+  htmlFor,
   children
 }: {
   label: string
+  htmlFor: string
   children: React.ReactNode
 }) {
   return (
     <div className="space-y-2">
-      <Label className="text-sm font-medium">{label}</Label>
+      <Label htmlFor={htmlFor} className="text-sm font-medium">{label}</Label>
       {children}
     </div>
   )
@@ -1178,7 +1010,7 @@ function RuntimeOption({
   checked: boolean
   disabled?: boolean
   label: string
-  description: string
+  description?: string
   onCheckedChange: (checked: boolean) => void
 }) {
   return (
@@ -1194,9 +1026,7 @@ function RuntimeOption({
         <Label htmlFor={id} className="text-sm">
           {label}
         </Label>
-        <div className="text-xs leading-relaxed text-muted-foreground">
-          {description}
-        </div>
+        {description && <div className="text-xs leading-relaxed text-muted-foreground">{description}</div>}
       </div>
     </div>
   )
@@ -1207,8 +1037,6 @@ function ProviderCard({
   subtitle,
   initials,
   active,
-  selected,
-  onSelect,
   onApply,
   applyLabel,
   busy,
@@ -1219,8 +1047,6 @@ function ProviderCard({
   subtitle: string
   initials?: string
   active: boolean
-  selected: boolean
-  onSelect: () => void
   onApply: () => void
   applyLabel: string
   busy?: boolean
@@ -1236,24 +1062,15 @@ function ProviderCard({
   return (
     <div
       className={cn(
-        "group relative flex min-h-[66px] items-center gap-3 rounded-lg border p-3 transition-colors",
-        selected
-          ? "border-primary/45 bg-primary/5 shadow-sm"
-          : "bg-card hover:border-primary/25 hover:bg-accent/45 focus-within:border-primary/25 focus-within:bg-accent/45"
+        "flex min-h-[66px] items-center gap-3 rounded-lg border p-3",
+        active ? "border-primary/45 bg-primary/5" : "bg-card"
       )}
     >
-      {selected && (
-        <div className="absolute inset-y-3 left-0 w-1 rounded-r-full bg-primary" />
-      )}
-      <button
-        type="button"
-        onClick={onSelect}
-        className="min-w-0 flex-1 flex items-center gap-3 text-left"
-      >
+      <div className="flex min-w-0 flex-1 items-center gap-3">
         <div
           className={cn(
             "grid size-10 shrink-0 place-items-center rounded-md border text-xs font-semibold",
-            selected
+            active
               ? "border-primary/20 bg-primary/10 text-primary"
               : "bg-muted text-muted-foreground"
           )}
@@ -1266,21 +1083,14 @@ function ProviderCard({
             {subtitle}
           </div>
         </div>
-      </button>
-      {active && (
-        <div className="shrink-0 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
-          <CurrentBadge />
-        </div>
-      )}
-      <div
-        className="absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-2 pl-3 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
-      >
-        <Button type="button" size="sm" onClick={onApply} disabled={busy}>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {active ? <CurrentBadge /> : <Button type="button" size="sm" onClick={onApply} disabled={busy}>
           <Play className="size-3.5" />
           {applyLabel}
-        </Button>
+        </Button>}
         {onEdit && (
-          <Button type="button" variant="outline" size="sm" onClick={onEdit}>
+          <Button type="button" variant="outline" size="sm" onClick={onEdit} disabled={busy}>
             <Pencil className="size-3.5" />
             编辑
           </Button>
@@ -1291,6 +1101,7 @@ function ProviderCard({
             variant="ghost"
             size="icon"
             className="size-8 text-muted-foreground hover:text-destructive"
+            disabled={busy}
             onClick={onRemove}
             aria-label={`删除供应商 ${title}`}
           >
@@ -1313,86 +1124,72 @@ function CurrentBadge() {
   )
 }
 
-function ModelField({
-  label,
-  value,
-  onChange,
-  options
-}: {
-  label: string
-  value: string
-  onChange: (value: string) => void
-  options: string[]
-}) {
-  return (
-    <StackField label={label}>
-      <ModelInput value={value} onChange={onChange} options={options} />
-    </StackField>
-  )
-}
-
 function ModelInput({
-  value,
-  onChange,
-  options
+  id, disabled, value, onChange, options
 }: {
+  id: string
+  disabled: boolean
   value: string
   onChange: (value: string) => void
   options: string[]
 }) {
   const [open, setOpen] = useState(false)
-  const filteredOptions = useMemo(
-    () => filterModelOptions(options, value),
-    [options, value]
-  )
+  const [index, setIndex] = useState(-1)
+  const matches = useMemo(() => filterModelOptions(options, value), [options, value])
+  const visible = open && options.length > 0
+  const select = (model: string) => {
+    onChange(model)
+    setOpen(false)
+  }
 
   return (
     <div className="relative">
       <Input
+        id={id}
+        disabled={disabled}
         value={value}
-        onFocus={() => setOpen(true)}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={visible}
+        aria-controls={visible ? `${id}-options` : undefined}
+        aria-activedescendant={visible && index >= 0 ? `${id}-${index}` : undefined}
+        onFocus={() => { setIndex(-1); setOpen(true) }}
         onBlur={() => setOpen(false)}
-        onChange={(e) => {
-          onChange(e.target.value)
-          setOpen(true)
+        onChange={(e) => { onChange(e.target.value); setIndex(-1); setOpen(true) }}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
+          if ((e.key === "ArrowDown" || e.key === "ArrowUp") && matches.length) {
+            e.preventDefault()
+            setOpen(true)
+            setIndex((current) => e.key === "ArrowDown" ? (current + 1) % matches.length
+              : current <= 0 ? matches.length - 1 : current - 1)
+          } else if (visible && e.key === "Enter" && matches[index]) {
+            e.preventDefault()
+            select(matches[index])
+          } else if (visible && e.key === "Escape") {
+            e.preventDefault()
+            e.stopPropagation()
+            setOpen(false)
+          }
         }}
-        placeholder="选择或输入供应商模型 ID"
+        placeholder="选择或输入模型 ID"
         className="font-mono text-xs"
       />
-      {open && options.length > 0 && (
-        <div
-          role="listbox"
-          className="absolute z-30 mt-1 max-h-56 w-full overflow-auto rounded-md border bg-popover p-1 shadow-lg"
-        >
-          {filteredOptions.length === 0 ? (
-            <div className="px-2 py-2 text-xs text-muted-foreground">
-              没有匹配的模型
-            </div>
-          ) : (
-            filteredOptions.map((model) => {
-              const active = model === value
-              return (
-                <button
-                  key={model}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  onMouseDown={(e) => {
-                    e.preventDefault()
-                    onChange(model)
-                    setOpen(false)
-                  }}
-                  className={
-                    active
-                      ? "w-full rounded-sm bg-accent px-2 py-2 text-left font-mono text-xs text-accent-foreground"
-                      : "w-full rounded-sm px-2 py-2 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                  }
-                >
-                  {model}
-                </button>
-              )
-            })
-          )}
+      {visible && (
+        <div id={`${id}-options`} role="listbox"
+          className="absolute z-30 mt-1 max-h-56 w-full overflow-auto rounded-md border bg-popover p-1 shadow-lg">
+          {!matches.length && <div className="px-2 py-2 text-xs text-muted-foreground">没有匹配的模型</div>}
+          {matches.map((model, i) => (
+            <button key={model} type="button" role="option" tabIndex={-1}
+              id={`${id}-${i}`} aria-selected={model === value}
+              ref={i === index ? (node) => node?.scrollIntoView({ block: "nearest" }) : undefined}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => select(model)}
+              className={cn("block w-full truncate rounded-sm px-2 py-1.5 text-left font-mono text-xs hover:bg-accent",
+                i === index && "bg-accent", model === value && "font-medium text-primary")}>
+              {model}
+            </button>
+          ))}
         </div>
       )}
     </div>

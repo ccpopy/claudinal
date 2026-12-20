@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils"
 
 interface SelectProps
   extends Omit<React.ComponentProps<"select">, "children"> {
-  options: Array<{ value: string; label: string; className?: string }>
+  options: Array<{ value: string; label: string; className?: string; disabled?: boolean }>
   triggerClassName?: string
 }
 
@@ -17,7 +17,7 @@ function Select({
   return (
     <div
       className={cn(
-        "relative inline-flex items-center w-full max-w-full rounded-md border border-input bg-background shadow-xs transition-[color,box-shadow] focus-within:ring-2 focus-within:ring-ring/50 has-[:disabled]:opacity-50 has-[:disabled]:cursor-not-allowed",
+        "relative inline-flex items-center w-full max-w-full rounded-md border border-input bg-background shadow-xs transition-[color,box-shadow] focus-within:ring-2 focus-within:ring-ring/50 has-[select:disabled]:opacity-50 has-[:disabled]:cursor-not-allowed",
         triggerClassName
       )}
     >
@@ -30,7 +30,7 @@ function Select({
         {...props}
       >
         {options.map((o) => (
-          <option key={o.value} value={o.value} className={o.className}>
+          <option key={o.value} value={o.value} className={o.className} disabled={o.disabled}>
             {o.label}
           </option>
         ))}

@@ -244,7 +244,13 @@ async fn handle(
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|e| Error::Other(format!("proxy method: {e}")))?;
     let url = forward_url(&config.target_url, path, config.use_full_url, openai_chat)?;
-    let client = http_client(&config, &url)?;
+    let client =
+        provider_client_builder(&url, &config.network_proxy_url, &config.network_no_proxy)?
+            // 流式对话只限制连接和块间空闲时间。
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(300))
+            .build()
+            .map_err(|e| Error::Other(format!("proxy http client: {e}")))?;
     let mut req = client.request(method, url);
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
@@ -1713,21 +1719,27 @@ fn forward_url(
     Ok(format!("{target}{path}"))
 }
 
-fn http_client(config: &ProxyConfig, request_url: &str) -> Result<reqwest::Client> {
-    // 不用总超时：流式响应整轮可超过任意固定上限，会被中途掐断。
-    // connect 上限 + 块间空闲（read）上限既放行长流，又能让挂死连接失败。
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(300));
-    let proxy_url = config.network_proxy_url.trim();
-    if !proxy_url.is_empty() && !matches_no_proxy(request_url, &config.network_no_proxy) {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| Error::Other(format!("proxy network url: {e}")))?;
-        builder = builder.proxy(proxy);
+pub(crate) fn provider_client_builder(
+    request_url: &str,
+    proxy_url: &str,
+    no_proxy: &str,
+) -> Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder();
+    // 跳过显式代理时，reqwest 仍可能从进程环境读取 HTTP(S)_PROXY。
+    let bypass = if no_proxy.trim().is_empty() {
+        "localhost,127.0.0.1,::1"
+    } else {
+        no_proxy
+    };
+    if matches_no_proxy(request_url, bypass) {
+        return Ok(builder.no_proxy());
     }
-    builder
-        .build()
-        .map_err(|e| Error::Other(format!("proxy http client: {e}")))
+    if proxy_url.trim().is_empty() {
+        return Ok(builder);
+    }
+    let proxy = reqwest::Proxy::all(proxy_url.trim())
+        .map_err(|e| Error::Other(format!("proxy network url: {e}")))?;
+    Ok(builder.proxy(proxy))
 }
 
 fn matches_no_proxy(request_url: &str, no_proxy: &str) -> bool {
@@ -2611,6 +2623,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut config = proxy_config();
         config.target_url = format!("http://{upstream_addr}");
+        config.network_proxy_url = "http://127.0.0.1:1".into();
+        config.network_no_proxy = "127.0.0.1".into();
         let proxy_url = start(config, Some(ProxyStatusReporter::new(tx)))
             .await
             .expect("start proxy");
@@ -2629,7 +2643,7 @@ mod tests {
         assert!(event.message.contains("Service Unavailable"));
 
         let second = proxy_roundtrip(&proxy_url, "/v1/messages", body).await;
-        assert!(second.starts_with("HTTP/1.1 200 OK"));
+        assert!(second.starts_with("HTTP/1.1 200 OK"), "{second:?}");
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .expect("recovered event in time")

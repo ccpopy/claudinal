@@ -158,9 +158,47 @@ fn require_minimum(version: &str, minimum: (u32, u32, u32), feature: &str) -> Re
     }
 }
 
+fn valid_name(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+}
+
+pub fn models_reply(raw: &Value) -> Result<Value> {
+    let models = raw
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Other("CLI 模型列表格式无效".into()))?;
+    let mut result = Vec::new();
+    for model in models {
+        let Some(value) = model.get("value").filter(|v| valid_name(v)) else {
+            continue;
+        };
+        let mut item = json!({ "value": value });
+        for key in ["displayName", "resolvedModel"] {
+            if let Some(name) = model.get(key).filter(|v| valid_name(v)) {
+                item[key] = name.clone();
+            }
+        }
+        for key in ["supportsEffort", "supportsFastMode"] {
+            if let Some(flag) = model.get(key).filter(|v| v.is_boolean()) {
+                item[key] = flag.clone();
+            }
+        }
+        if let Some(levels) = model.get("supportedEffortLevels").and_then(Value::as_array) {
+            item["supportedEffortLevels"] =
+                Value::Array(levels.iter().filter(|v| valid_name(v)).cloned().collect());
+        }
+        result.push(item);
+    }
+    Ok(Value::Array(result))
+}
+
 pub fn project_settings(settings: &Value) -> Value {
     let mut result = Map::new();
     for key in [
+        "model",
+        "lockedEffortLevel",
         "effortLevel",
         "ultracode",
         "fastMode",
@@ -202,7 +240,10 @@ pub fn project_settings(settings: &Value) -> Value {
 
 fn setting_value(key: &str, value: &Value, per_model: bool) -> bool {
     match key {
-        "effortLevel" => matches!(value.as_str(), Some("low" | "medium" | "high" | "xhigh")),
+        "model" => valid_name(value),
+        "effortLevel" | "lockedEffortLevel" => {
+            matches!(value.as_str(), Some("low" | "medium" | "high" | "xhigh"))
+        }
         "maxEffortLevel" => matches!(
             value.as_str(),
             Some("low" | "medium" | "high" | "xhigh" | "max")
@@ -223,10 +264,7 @@ fn setting_value(key: &str, value: &Value, per_model: bool) -> bool {
 pub fn validate_settings_reply(raw: &Value) -> Result<()> {
     if !raw.get("effective").is_some_and(Value::is_object)
         || !raw.get("applied").is_some_and(Value::is_object)
-        || !raw
-            .pointer("/applied/model")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        || !raw.pointer("/applied/model").is_some_and(valid_name)
         || !raw
             .pointer("/applied/effort")
             .and_then(Value::as_str)
@@ -250,9 +288,7 @@ pub fn settings_reply(raw: &Value, activity: &Activity) -> Value {
             .get("applied")
             .and_then(|v| v.get(key))
             .filter(|v| match key {
-                "model" => v.as_str().is_some_and(|s| {
-                    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
-                }),
+                "model" => valid_name(v),
                 "effort" => matches!(
                     v.as_str(),
                     Some("low" | "medium" | "high" | "xhigh" | "max")
@@ -392,6 +428,19 @@ struct EndedTask {
     run: Option<String>,
     notification_seen: bool,
 }
+#[derive(serde::Deserialize)]
+struct InterruptReceipt {
+    still_queued: Vec<String>,
+    cancelled: Option<Vec<String>>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum InterruptOutcome {
+    Interrupted { cancelled: Vec<String> },
+    Stopped,
+}
+
 #[derive(Default)]
 pub struct Activity {
     pub turn_active: bool,
@@ -405,6 +454,7 @@ pub struct Activity {
     tasks_overflow: bool,
     pub permissions: HashSet<String>,
     pending_inputs: HashSet<String>,
+    can_cancel_queued: bool,
     permissions_overflow: bool,
     pub epoch: u64,
     pub fast_state: Option<String>,
@@ -420,6 +470,41 @@ impl Activity {
             && !self.tasks_overflow
             && !self.permissions_overflow
     }
+    pub fn interrupt_request(&self, cancel_queued: bool) -> Option<Value> {
+        if !cancel_queued {
+            return Some(json!({"subtype":"interrupt"}));
+        }
+        self.can_cancel_queued
+            .then(|| json!({"subtype":"interrupt","cancel_queued":true}))
+    }
+
+    pub fn apply_interrupt(
+        &mut self,
+        reply: Value,
+        cancel_queued: bool,
+    ) -> Result<InterruptOutcome> {
+        let receipt: InterruptReceipt = serde_json::from_value(reply)?;
+        // A surviving local input would start another turn after Stop.
+        if receipt
+            .still_queued
+            .iter()
+            .any(|id| self.pending_inputs.contains(id))
+        {
+            return Ok(InterruptOutcome::Stopped);
+        }
+        let mut cancelled = if cancel_queued {
+            receipt
+                .cancelled
+                .ok_or_else(|| Error::Other("CLI 未确认取消排队输入".into()))?
+        } else {
+            Vec::new()
+        };
+        // The command queue may also contain non-user work. Only attribute
+        // cancellations to this process's own outstanding input UUIDs.
+        cancelled.retain(|id| self.pending_inputs.remove(id));
+        Ok(InterruptOutcome::Interrupted { cancelled })
+    }
+
     pub fn begin_inputs(&mut self, ids: &[String]) -> Result<()> {
         if ids.len() > 1024
             || self.pending_inputs.len()
@@ -440,7 +525,9 @@ impl Activity {
         Ok(())
     }
     pub fn observe(&mut self, value: &Value) {
-        if value.get("parent_tool_use_id").is_none_or(Value::is_null)
+        let main = value.get("parent_tool_use_id").is_none_or(Value::is_null)
+            && value.get("agent_id").is_none_or(Value::is_null);
+        if main
             && matches!(
                 value.get("type").and_then(Value::as_str),
                 Some("result" | "system" | "notification")
@@ -452,6 +539,12 @@ impl Activity {
             value.get("type").and_then(Value::as_str),
             value.get("subtype").and_then(Value::as_str),
         ) {
+            (Some("system"), Some("init")) if main => {
+                self.can_cancel_queued = value
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "interrupt_cancel_queued_v1"));
+            }
             (Some("system"), Some("task_started")) => {
                 if let Some(id) = value.get("task_id").and_then(Value::as_str) {
                     self.track_task(id, value.get("run_id").and_then(Value::as_str));
@@ -518,7 +611,7 @@ impl Activity {
                     }
                 }
             }
-            (Some("result"), _) => {
+            (Some("result"), _) if main => {
                 self.turn_active = false;
                 if let Some(ids) = value.get("user_message_uuids") {
                     if let Some(ids) = ids.as_array().filter(|ids| {
@@ -710,6 +803,88 @@ mod tests {
     }
 
     #[test]
+    fn only_live_main_init_can_enable_atomic_queue_cancellation() {
+        let mut activity = Activity::default();
+        assert_eq!(
+            activity.interrupt_request(false),
+            Some(json!({"subtype":"interrupt"}))
+        );
+        assert!(activity.interrupt_request(true).is_none());
+        let mut init = json!({"type":"system","subtype":"init","capabilities":["future","interrupt_cancel_queued_v1"],"agent_id":"child"});
+        activity.observe(&init);
+        assert!(activity.interrupt_request(true).is_none());
+        init["agent_id"] = Value::Null;
+        init["parent_tool_use_id"] = json!("child");
+        activity.observe(&init);
+        assert!(activity.interrupt_request(true).is_none());
+        init["parent_tool_use_id"] = Value::Null;
+        activity.observe(&init);
+        assert_eq!(
+            activity.interrupt_request(true),
+            Some(json!({"subtype":"interrupt","cancel_queued":true}))
+        );
+        init["capabilities"] = json!(["interrupt_receipt_v1"]);
+        activity.observe(&init);
+        assert!(activity.interrupt_request(true).is_none());
+    }
+
+    #[test]
+    fn cancelled_guides_clear_pending_input_without_finishing_the_active_turn() {
+        for result_first in [false, true] {
+            let mut activity = Activity::default();
+            activity
+                .begin_inputs(&["active".into(), "guide".into()])
+                .unwrap();
+            activity.observe(&json!({"type":"result","agent_id":"child","user_message_uuids":["active","guide"]}));
+            assert!(activity.turn_active);
+            assert_eq!(activity.pending_inputs.len(), 2);
+            let result = json!({"type":"result","terminal_reason":"aborted_streaming","user_message_uuids":["active"]});
+            if result_first {
+                activity.observe(&result);
+                assert!(!activity.idle());
+            }
+            let receipt = json!({"still_queued":[], "cancelled":["guide","other","guide"], "future_field":true});
+            assert_eq!(
+                activity.apply_interrupt(receipt, true).unwrap(),
+                InterruptOutcome::Interrupted {
+                    cancelled: vec!["guide".into()]
+                }
+            );
+            if !result_first {
+                assert!(!activity.idle());
+                activity.observe(&result);
+            }
+            assert!(activity.idle());
+        }
+    }
+
+    #[test]
+    fn a_surviving_or_unconfirmed_input_is_never_reported_as_recalled() {
+        let mut activity = Activity::default();
+        activity.begin_inputs(&["guide".into()]).unwrap();
+        for bad in [
+            json!({}),
+            json!({"still_queued":[]}),
+            json!({"still_queued":[], "cancelled":[42]}),
+        ] {
+            assert!(activity.apply_interrupt(bad, true).is_err());
+        }
+        assert_eq!(
+            activity
+                .apply_interrupt(json!({"still_queued":[],"cancelled":[]}), true)
+                .unwrap(),
+            InterruptOutcome::Interrupted { cancelled: vec![] }
+        );
+        assert_eq!(
+            activity
+                .apply_interrupt(json!({"still_queued":["guide"]}), false)
+                .unwrap(),
+            InterruptOutcome::Stopped
+        );
+        assert!(activity.pending_inputs.contains("guide"));
+    }
+
+    #[test]
     fn next_turn_guide_stays_busy_until_its_own_attributed_result() {
         let mut activity = Activity::default();
         activity.begin_inputs(&["a".into()]).unwrap();
@@ -763,6 +938,28 @@ mod tests {
             &json!({"effortLevel":true,"fastMode":"low","ultracode":"secret","modelSettings":{"x":{"effortLevel":999,"autoCompactWindow":"secret","maxEffortLevel":true}}}),
         );
         assert_eq!(invalid, json!({"modelSettings":{"x":{}}}));
+    }
+
+    #[test]
+    fn model_list_projects_only_display_and_capability_fields() {
+        let raw = json!({"models":[
+            {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-5-5","supportsEffort":true,
+             "supportedEffortLevels":["high","max",false],"supportsFastMode":false,"env":{"apiKey":"secret"}},
+            {"value":"bad\nname"}, {"value":"custom","resolvedModel":{"key":"secret"},"supportsEffort":"wrong"}
+        ]});
+        assert_eq!(
+            models_reply(&raw).unwrap(),
+            json!([
+                {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-5-5","supportsEffort":true,
+                 "supportedEffortLevels":["high","max"],"supportsFastMode":false},
+                {"value":"custom"}
+            ])
+        );
+        assert!(models_reply(&json!({"models": false})).is_err());
+        assert_eq!(
+            project_settings(&json!({"model":"opus","lockedEffortLevel":"high","token":"secret"})),
+            json!({"model":"opus","lockedEffortLevel":"high"})
+        );
     }
 
     #[test]

@@ -102,6 +102,8 @@ export interface LocalFileReference {
   original: string
   /** A bare POSIX root name needs user-initiated filesystem confirmation. */
   needsConfirmation?: boolean
+  /** Unqualified filename in assistant prose. Resolve on click, never while streaming. */
+  searchRoot?: string
 }
 
 export interface ReferenceOptions {
@@ -190,10 +192,12 @@ export function classifyReference(value: string, options: ReferenceOptions): Ref
     return ordinary(/^\/[\w.:-]+(?:\s|$)/.test(raw) ? "command" : "code")
   }
   const guaranteed = ["tool", "git", "attachment", "explicit"].includes(options.source)
-  if (!guaranteed && /^(?:[a-z][a-z\d+.-]*:(?![\\/])|https?:\/\/|\/\/)/i.test(raw) && !/^file:\/\//i.test(raw)) {
+  const location = options.source === "git" || options.source === "attachment" ? { path: raw } : splitLocation(raw)
+  // A bare filename with a line suffix (App.tsx:42) also looks like a URL scheme.
+  const url = "line" in location && fileShaped(location.path) ? location.path : raw
+  if (!guaranteed && /^(?:[a-z][a-z\d+.-]*:(?![\\/])|https?:\/\/|\/\/)/i.test(url) && !/^file:\/\//i.test(url)) {
     return ordinary("external")
   }
-  const location = options.source === "git" || options.source === "attachment" ? { path: raw } : splitLocation(raw)
   let pathValue = location.path
   // Markdown destinations are URLs. Decode their path once, after splitting the
   // explicit location fragment, while preserving percent signs in inline filenames.
@@ -226,7 +230,8 @@ export function classifyReference(value: string, options: ReferenceOptions): Ref
   }
   path = normalizePath(path, platform)
   const needsConfirmation = !guaranteed && /^\/[^/]+$/.test(filePath) && !fileShaped(filePath)
-  return { kind: "local", reference: { path, ...("line" in location ? { line: location.line, column: location.column } : {}), kind: /[\\/]$/.test(filePath) || filePath === "/" ? "directory" : fileShaped(filePath) ? "file" : "unknown", source: options.source, original: value, ...(needsConfirmation ? { needsConfirmation: true } : {}) } }
+  const searchRoot = !guaranteed && !explicit && !/[\\/]/.test(filePath) ? options.cwd : undefined
+  return { kind: "local", reference: { path, ...(searchRoot ? { searchRoot } : {}), ...("line" in location ? { line: location.line, column: location.column } : {}), kind: /[\\/]$/.test(filePath) || filePath === "/" ? "directory" : fileShaped(filePath) ? "file" : "unknown", source: options.source, original: value, ...(needsConfirmation ? { needsConfirmation: true } : {}) } }
 }
 
 export function parseLocalFileReference(value: string, options: ReferenceOptions): LocalFileReference | null {

@@ -104,6 +104,8 @@ export interface UISystemInit {
   tools: string[]
   skills: string[]
   slashCommands: string[]
+  terminalSlashCommands?: string[]
+  commandDescriptions?: Record<string, string>
   agents: string[]
   plugins?: string[]
   version?: string
@@ -116,6 +118,8 @@ export interface UISystemInit {
 export interface UISystemStatus {
   kind: "system_status"
   status: string
+  severity?: "warning" | "retry" | "notice"
+  toolUseId?: string
   ts: number
 }
 
@@ -125,7 +129,7 @@ export interface UIResult {
   result?: string
   /** 部分网关把错误详情放在 error 字段而非 result */
   error?: string
-  totalCostUsd?: number
+  turnCostUsd?: number
   durationMs?: number
   durationApiMs?: number
   numTurns?: number

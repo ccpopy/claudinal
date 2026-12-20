@@ -43,6 +43,6 @@ export class InstalledCliCapabilityStore {
   }
 }
 
-export const installedCliCapabilities = new InstalledCliCapabilityStore((refresh) => claudeCapabilities(undefined, refresh))
+export const installedCliCapabilities = new InstalledCliCapabilityStore(claudeCapabilities)
 /** Diagnostics shares the snapshot directly; no installation event or refresh loop. */
 export const refreshInstalledCliCapabilities = () => installedCliCapabilities.refresh(true)

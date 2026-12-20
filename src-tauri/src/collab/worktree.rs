@@ -178,6 +178,7 @@ pub fn remove_worker_worktree_in(
             && !run_git_checked(
                 worktree_path,
                 &[
+                    "--no-optional-locks",
                     "status",
                     "--porcelain",
                     "--untracked-files=all",
@@ -286,7 +287,15 @@ pub fn merge_worker_worktree(
     let main_git = idle_git_dir(repo_cwd)?;
     let before = run_git_checked(repo_cwd, &["rev-parse", "HEAD"])?;
     let before = before.trim();
-    let main_dirty = run_git_checked(repo_cwd, &["status", "--porcelain", "--untracked-files=no"])?;
+    let main_dirty = run_git_checked(
+        repo_cwd,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+    )?;
     if !main_dirty.trim().is_empty() {
         return Err(Error::Other(format!(
             "主工作区有未提交的改动，请先提交或用 git stash 收起后再合并：\n{}",
@@ -319,7 +328,12 @@ pub fn merge_worker_worktree(
         }
         let dirty = run_git_checked(
             worktree_path,
-            &["status", "--porcelain", "--untracked-files=all"],
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ],
         )?;
         if !dirty.trim().is_empty() {
             run_git_checked(worktree_path, &["add", "-A"])?;

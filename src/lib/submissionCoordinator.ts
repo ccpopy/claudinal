@@ -373,10 +373,6 @@ export class SubmissionCoordinator<C> {
     this.emit(task); void this.pump(task.conversationKey)
     return true
   }
-  /** Compatibility alias. New UI must label this operation as continuing the entire queue. */
-  resume(key: string) {
-    this.resumeQueue(key)
-  }
   cancel(id: string) {
     const task = this.tasks.get(id)
     if (!task || task.runState === "done") return
@@ -396,7 +392,21 @@ export class SubmissionCoordinator<C> {
       const pending = [...this.tasks.values()].find((t) => t.conversationKey === key && isPendingInput(t))
       if (pending) active.push(pending)
     }
+    const writing = active.some((task) => task.runState === "running" && task.deliveryState === "writing")
+    const pendingGuide = active.some((task) => task.mode === "guide" && task.deliveryState === "awaiting_ack")
     for (const task of active) this.cancel(task.messageId)
+    return { writing, pendingGuide }
+  }
+  confirmCancelledGuides(key: string, attemptIds: readonly string[]) {
+    for (const id of attemptIds) {
+      const task = this.tasks.get(this.attemptOwners.get(id) ?? "")
+      if (task?.conversationKey !== key || task.attemptId !== id || task.mode !== "guide"
+        || task.runState !== "cancelled" || task.deliveryState !== "delivery_unknown") continue
+      task.attempts.find((attempt) => attempt.id === id)!.deliveryCertainty = "not_sent"
+      task.deliveryState = "cancelled"
+      this.emit(task)
+      this.adapter.settled(task)
+    }
   }
   promote(id: string): boolean {
     const task = this.tasks.get(id)
@@ -426,9 +436,10 @@ export class SubmissionCoordinator<C> {
     this.attemptOwners.set(task.attemptId, id)
     task.localState = "saving"; task.deliveryState = "preparing"; task.runState = "idle"; task.error = undefined
     task.timings = { registered: performance.now() }
-    // Retrying a failed blocker may release its dependencies. A user stop stays explicit.
+    // An explicit retry after Stop applies to this input alone.
     const pause = this.paused.get(task.conversationKey)
-    if (!preservePause && pause?.reason !== "user_stop" && (!pause?.blockerId || pause.blockerId === id)) this.resumeQueue(task.conversationKey)
+    if (!preservePause && pause?.reason === "user_stop") this.resumedInputs.add(id)
+    else if (!preservePause && (!pause?.blockerId || pause.blockerId === id)) this.resumeQueue(task.conversationKey)
     task.pause = this.isQueuePaused(task) ? this.paused.get(task.conversationKey) : undefined
     this.emit(task)
     const attempt = task.attemptId

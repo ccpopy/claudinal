@@ -52,7 +52,6 @@ import {
   SettingsCard,
   SettingsSection,
   SettingsSectionBody,
-  SettingsSectionFooter,
   SettingsSectionHeader
 } from "./layout"
 
@@ -156,7 +155,9 @@ function createClaudeCliProgressEventName(): string {
 
 export function General() {
   const [cfg, setCfg] = useState<AppSettings>(() => loadSettings())
-  const [dirty, setDirty] = useState(false)
+  const [tool, setTool] = useState(cfg.permissionPromptTool)
+  const [mcpConfig, setMcpConfig] = useState(cfg.permissionMcpConfig)
+  const mcpDirty = tool !== cfg.permissionPromptTool || mcpConfig !== cfg.permissionMcpConfig
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateState, setUpdateState] = useState<UpdateCheckState>("idle")
   const [availableVersion, setAvailableVersion] = useState<string | null>(null)
@@ -178,14 +179,30 @@ export function General() {
     cliCommandProgress?.status === "failed"
 
   const update = (patch: Partial<AppSettings>) => {
-    setCfg((c) => ({ ...c, ...patch }))
-    setDirty(true)
+    try {
+      setCfg(saveSettings(patch))
+      return true
+    } catch (error) {
+      toast.error(`保存失败：${String(error)}`)
+      return false
+    }
   }
 
-  const save = () => {
-    saveSettings(cfg)
-    setDirty(false)
-    toast.success("已保存")
+  const saveMcp = () => {
+    const config = mcpConfig.trim()
+    if (config) {
+      try {
+        const servers = JSON.parse(config)?.mcpServers
+        if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+          toast.error("MCP 配置需要 mcpServers 对象")
+          return
+        }
+      } catch (error) {
+        toast.error(`MCP 配置格式错误：${String(error)}`)
+        return
+      }
+    }
+    if (update({ permissionPromptTool: tool, permissionMcpConfig: mcpConfig })) toast.success("权限工具配置已保存")
   }
 
   const checkUpdate = async () => {
@@ -538,19 +555,13 @@ export function General() {
       <SettingsSectionHeader
         icon={Cog}
         title="常规"
-        description="应用启动行为与更新检查。"
       />
 
       <SettingsSectionBody>
         <SettingsCard>
             <div className="flex items-center justify-between">
-              <div>
-                <Label className="text-sm">自动检查更新</Label>
-                <div className="text-xs text-muted-foreground mt-0.5">
-                  启动时检查 GitHub release，发现新版本时提示安装并重启。
-                </div>
-              </div>
-              <Switch
+              <Label className="text-sm" htmlFor="auto-update">启动时检查更新</Label>
+              <Switch id="auto-update"
                 checked={cfg.autoCheckUpdate}
                 onCheckedChange={(v) => update({ autoCheckUpdate: v })}
               />
@@ -576,7 +587,7 @@ export function General() {
                   }
                 >
                   <ExternalLink className="size-3.5 shrink-0" />
-                  <span className="truncate font-mono">{GITHUB_REPOSITORY_URL}</span>
+                  <span>GitHub</span>
                 </button>
               </div>
               <Button
@@ -593,16 +604,15 @@ export function General() {
             <Separator />
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-sm">会话完成通知</Label>
+                <Label className="text-sm" htmlFor="completion-notify">会话完成通知</Label>
                 <div className="text-xs text-muted-foreground mt-0.5">
-                  未在查看的会话完成时发送系统通知，并在任务栏图标上显示未读数量；打开对应会话后清除。
+                  后台会话完成时发送通知并显示任务栏角标。
                 </div>
               </div>
-              <Switch
+              <Switch id="completion-notify"
                 checked={cfg.completionNotify}
                 onCheckedChange={(v) => {
-                  update({ completionNotify: v })
-                  if (v) {
+                  if (update({ completionNotify: v }) && v) {
                     void ensureNotificationPermission()
                       .then((granted) => {
                         if (!granted) toast.warning("系统未授予通知权限，仅显示任务栏角标")
@@ -615,24 +625,19 @@ export function General() {
             <Separator />
             <div className="flex items-center justify-between gap-4">
               <div>
-                <Label className="text-sm">自动生成会话标题</Label>
+                <Label className="text-sm" htmlFor="auto-title">自动生成会话标题</Label>
                 <div className="text-xs text-muted-foreground mt-0.5">
-                  首轮回复后用小模型生成一次标题，会产生少量用量；失败时显示首条提问。
+                  首轮回复后生成一次，会产生少量用量。
                 </div>
               </div>
-              <Switch
+              <Switch id="auto-title"
                 checked={cfg.autoSessionTitle !== false}
                 onCheckedChange={(v) => update({ autoSessionTitle: v })}
               />
             </div>
             <Separator />
             <div className="flex items-center justify-between gap-4">
-              <div>
-                <Label className="text-sm" htmlFor="stream-reveal">流式文字渐显</Label>
-                <div className="text-xs text-muted-foreground mt-0.5">
-                  回复生成时新文字逐词淡入；代码块不受影响。
-                </div>
-              </div>
+              <Label className="text-sm" htmlFor="stream-reveal">回复文字渐显</Label>
               <Switch id="stream-reveal" checked={cfg.streamReveal !== false}
                 onCheckedChange={(v) => update({ streamReveal: v })} />
             </div>
@@ -642,12 +647,11 @@ export function General() {
               onChange={(scratchDir) => update({ scratchDir })}
             />
             <Separator />
-            <CliDiagnostics />
             <div className="flex items-center justify-between gap-4">
               <div>
                 <Label className="text-sm" htmlFor="prompt-suggestions-enabled">后续输入建议</Label>
                 <div className="text-xs text-muted-foreground mt-0.5">
-                  默认关闭。CLI 可能在回答结束后增加建议请求与用量；点击仅追加到草稿，由你确认发送。更改在下次启动会话进程时生效。
+                  新会话生效，可能产生额外用量。
                 </div>
               </div>
               <Switch id="prompt-suggestions-enabled" checked={cfg.promptSuggestionsEnabled === true}
@@ -656,11 +660,9 @@ export function General() {
             <Separator />
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-4">
-                <div>
-                  <Label className="text-sm">Claude CLI 版本</Label>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    自动检查本地 Claude CLI 是否满足桌面端最低要求；未安装时可按官方 npm 命令安装。
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="font-medium">Claude Code</span>
+                  {cliInfo?.installed && <span className="font-mono text-xs">{cliInfo.version}</span>}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <Button
@@ -699,24 +701,21 @@ export function General() {
                   )}
                 </div>
               </div>
-              {cliInfo && (
+              {cliInfo?.installed && cliInfo.supported && !cliUpdateAvailability && !cliInfo.version_error ? (
+                <details className="space-y-1 text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">安装详情</summary>
+                  <div className="break-all font-mono">{cliInfo.path}</div>
+                  <div>最低版本 {cliInfo.min_supported_version}</div>
+                  <div>更新命令 <code>{cliInfo.update_command}</code></div>
+                </details>
+              ) : cliInfo && (
                 <SettingsCallout
-                  tone={
-                    !cliInfo.installed
-                      ? "warn"
-                      : cliInfo.supported
-                      ? "info"
-                      : "warn"
-                  }
+                  tone={cliInfo.installed && cliInfo.supported ? "info" : "warn"}
                 >
                   <div className="flex items-center gap-2 font-medium text-foreground">
                     <Terminal className="size-3.5" />
                     <span>
-                      {cliInfo.installed
-                        ? cliInfo.version
-                        : cliInfo.version_error
-                        ? "检测失败"
-                        : "未安装"}
+                      {cliInfo.version_error ? "检测失败" : !cliInfo.installed ? "未安装" : cliInfo.supported ? "有可用更新" : "版本过低"}
                     </span>
                   </div>
                   {cliInfo.path && (
@@ -863,13 +862,10 @@ export function General() {
             </div>
             <Separator />
             <div className="space-y-3">
-              <div>
-                <Label className="text-sm">默认权限模式</Label>
-                <div className="text-xs text-muted-foreground mt-0.5">
-                  新会话的默认权限策略。Composer 内的「计划模式」和权限模式选择器是会话级覆盖，不会写回这里。
-                </div>
-              </div>
-              <Select
+              <CliDiagnostics />
+              <Separator />
+              <Label htmlFor="default-permission" className="text-sm">默认权限模式</Label>
+              <Select id="default-permission"
                 value={cfg.defaultPermissionMode}
                 onChange={(e) =>
                   update({
@@ -887,61 +883,32 @@ export function General() {
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-4">
                 <div>
-                  <Label className="text-sm">使用 MCP 权限工具</Label>
+                  <Label htmlFor="permission-mcp" className="text-sm">使用 MCP 权限工具</Label>
                   <div className="text-xs text-muted-foreground mt-0.5">
-                    关闭时使用内置 stdio 权限弹窗；开启后把权限请求交给 MCP 工具。
+                    新会话的权限请求将由 MCP 工具处理。
                   </div>
                 </div>
-                <Switch
+                <Switch id="permission-mcp"
                   checked={cfg.permissionMcpEnabled}
                   onCheckedChange={(v) => update({ permissionMcpEnabled: v })}
                 />
               </div>
 
-              <div className="space-y-3">
-                <div>
-                  <Label className="text-sm">MCP 权限工具</Label>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    传给 --permission-prompt-tool；默认指向内置 Rust MCP server。
-                  </div>
+              {cfg.permissionMcpEnabled && <div className="space-y-2">
+                <Label htmlFor="permission-tool">工具名称</Label>
+                <Input id="permission-tool" value={tool} onChange={(e) => setTool(e.target.value)}
+                  placeholder="使用内置工具" className="font-mono text-xs" />
+                <Label htmlFor="permission-config">MCP 配置（JSON）</Label>
+                <Textarea id="permission-config" value={mcpConfig} onChange={(e) => setMcpConfig(e.target.value)}
+                  placeholder="使用内置配置" className="min-h-32 font-mono text-xs" />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-muted-foreground">{"${CLAUDINAL_EXE}"} 代表当前应用路径。</span>
+                  {mcpDirty && <Button size="sm" onClick={saveMcp}><Save />保存工具配置</Button>}
                 </div>
-                <Input
-                  value={cfg.permissionPromptTool}
-                  onChange={(e) =>
-                    update({ permissionPromptTool: e.target.value })
-                  }
-                  disabled={!cfg.permissionMcpEnabled}
-                  className="font-mono text-xs"
-                />
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <Label className="text-sm">MCP 配置 JSON</Label>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    传给 --mcp-config；${"{CLAUDINAL_EXE}"} 会在启动时替换为当前应用二进制路径。
-                  </div>
-                </div>
-                <Textarea
-                  value={cfg.permissionMcpConfig}
-                  onChange={(e) =>
-                    update({ permissionMcpConfig: e.target.value })
-                  }
-                  disabled={!cfg.permissionMcpEnabled}
-                  className="min-h-32 font-mono text-xs"
-                />
-              </div>
+              </div>}
             </div>
         </SettingsCard>
       </SettingsSectionBody>
-
-      <SettingsSectionFooter>
-        <Button onClick={save} disabled={!dirty}>
-          <Save />
-          保存
-        </Button>
-        {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
-      </SettingsSectionFooter>
     </SettingsSection>
   )
 }
@@ -978,7 +945,7 @@ function ScratchDirSetting({
       <div className="min-w-0">
         <Label className="text-sm">临时对话目录</Label>
         <div className="text-xs text-muted-foreground mt-0.5">
-          保存后用于新建的临时对话。
+          仅影响新对话。
         </div>
         <div className="mt-1 truncate font-mono text-xs text-muted-foreground" title={current || undefined}>
           {current || (defaultDir === null ? "正在读取默认位置…" : "无法读取默认位置")}

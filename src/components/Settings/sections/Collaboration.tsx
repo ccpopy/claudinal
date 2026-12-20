@@ -29,6 +29,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -138,11 +139,12 @@ export function parseCustomAcpArgs(raw: string): string[] {
 
 export function buildDefaultProviderOptions(
   cfg: CollabSettings
-): Array<{ value: CollabProviderId; label: string }> {
-  const options: Array<{ value: CollabProviderId; label: string }> =
+): Array<{ value: CollabProviderId; label: string; disabled?: boolean }> {
+  const options: Array<{ value: CollabProviderId; label: string; disabled?: boolean }> =
     BUILTIN_PROVIDER_METAS.map((meta) => ({
       value: meta.id,
-      label: meta.label
+      label: meta.label,
+      disabled: !cfg.enabledProviders[meta.id]
     }))
 
   const seen = new Set<string>(BUILTIN_COLLAB_PROVIDERS)
@@ -164,7 +166,8 @@ export function buildDefaultProviderOptions(
       seen.add(id)
       options.push({
         value: id,
-        label: `${displayLabel}（未启用）`
+        label: `${displayLabel}（未启用）`,
+        disabled: true
       })
     }
   }
@@ -394,7 +397,6 @@ export function CollaborationView({
       <SettingsSectionHeader
         icon={Bot}
         title="协同"
-        description="让 Claude 邀请其他 AI 编程助手一起讨论、分工和互相检查。"
         actions={
           <Button
             variant="outline"
@@ -416,7 +418,7 @@ export function CollaborationView({
                 启用协同
               </Label>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                对之后新建的会话生效。
+                新会话生效
               </p>
             </div>
             <Switch
@@ -428,37 +430,13 @@ export function CollaborationView({
 
           <Separator />
 
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-            <div className="min-w-0">
-              <Label className="text-sm">默认助手</Label>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {cfg.delegateExecution
-                  ? "由它负责规划和写代码。"
-                  : "没有指定时，Claude 优先请它帮忙。"}
-              </p>
-            </div>
-            <Select
-              value={cfg.defaultProvider}
-              onChange={(event) =>
-                onUpdate({
-                  defaultProvider: event.target.value as CollabProviderId
-                })
-              }
-              options={defaultProviderOptions}
-              triggerClassName="w-[220px]"
-              aria-label="默认助手"
-            />
-          </div>
-
-          <Separator />
-
           <div className="flex items-center justify-between gap-4 px-4 py-3.5">
             <div className="min-w-0">
               <Label htmlFor="collab-delegate" className="text-sm">
                 Claude 只做调度
               </Label>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                规划和写代码交给默认助手，Claude 只负责派活、检查和合并。
+                默认助手负责规划和写代码，Claude 负责分工与审核。
               </p>
             </div>
             <Switch
@@ -469,9 +447,20 @@ export function CollaborationView({
               }
             />
           </div>
+        </SettingsCard>
 
+        <SettingsCard className="gap-0 space-y-0 p-0">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <Label htmlFor="collab-default" className="text-sm">默认助手</Label>
+            <Select
+              id="collab-default"
+              value={cfg.defaultProvider}
+              onChange={(event) => onUpdate({ defaultProvider: event.target.value as CollabProviderId })}
+              options={defaultProviderOptions}
+              triggerClassName="w-[220px]"
+            />
+          </div>
           <Separator />
-
           <AdvancedPolicy
             cfg={cfg}
             onUpdate={onUpdate}
@@ -481,12 +470,9 @@ export function CollaborationView({
 
         <section className="space-y-3">
           <div className="flex items-end justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-semibold">可用助手</h3>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                打开开关的助手可以被邀请参与协同，已启用 {enabledCount} 个。
-              </p>
-            </div>
+            <h3 className="text-sm font-semibold">
+              可用助手 <span className="ml-1 text-xs font-normal text-muted-foreground">已选 {enabledCount} 个</span>
+            </h3>
             <Button
               variant="ghost"
               size="sm"
@@ -592,13 +578,13 @@ export function CollaborationView({
         </section>
       </SettingsSectionBody>
 
-      <SettingsSectionFooter>
-        <Button onClick={onSave} disabled={!dirty}>
+      {dirty && <SettingsSectionFooter>
+        <Button onClick={onSave}>
           <Save />
-          保存
+          保存助手设置
         </Button>
-        {dirty && <span className="text-xs text-warn">有未保存的修改</span>}
-      </SettingsSectionFooter>
+        <span className="text-xs text-warn">有未保存的修改</span>
+      </SettingsSectionFooter>}
     </SettingsSection>
   )
 }
@@ -649,7 +635,7 @@ function AdvancedPolicy({
       </CollapsibleTrigger>
       <CollapsibleContent>
         <div className="grid gap-4 border-t bg-muted/20 px-4 py-4 md:grid-cols-2">
-          <Field label="工作目录" hint="改文件的任务建议用独立副本，互不干扰。">
+          <Field label="工作目录">
             <Select
               value={cfg.defaultWorkspaceMode}
               onChange={(event) =>
@@ -667,7 +653,7 @@ function AdvancedPolicy({
             hint={
               isFollowSession
                 ? "全权限或自动编辑会话下，助手可直接修改代码；规划模式下自动只读。"
-                : "助手要执行命令或改文件时怎么处理。"
+                : undefined
             }
           >
             <Select
@@ -728,21 +714,14 @@ function AdvancedPolicy({
           </Field>
 
           {showManualAllowWrites && (
-            <div className="flex items-center justify-between gap-4 rounded-md border bg-background px-3 py-2.5 md:col-span-2">
-              <div className="min-w-0">
-                <Label htmlFor="collab-allow-writes" className="text-sm">
-                  允许助手修改文件
-                </Label>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  关闭时助手只能阅读和给建议。
-                </p>
-              </div>
-              <Switch
+            <Label htmlFor="collab-allow-writes" className="flex items-center gap-2 text-sm md:col-span-2">
+              <Checkbox
                 id="collab-allow-writes"
                 checked={cfg.allowWrites}
-                onCheckedChange={(allowWrites) => onUpdate({ allowWrites })}
+                onCheckedChange={(checked) => onUpdate({ allowWrites: checked === true })}
               />
-            </div>
+              允许助手修改文件
+            </Label>
           )}
 
           {showAllowedPaths && (
@@ -865,9 +844,9 @@ function ProviderRowShell({
             {summary}
           </p>
         </div>
-        <Switch
+        <Checkbox
           checked={enabled}
-          onCheckedChange={onEnabledChange}
+          onCheckedChange={(value) => onEnabledChange(value === true)}
           aria-label={`启用 ${name}`}
         />
         <CollapsibleTrigger asChild>
@@ -1140,8 +1119,18 @@ export function Collaboration() {
   latestCfgRef.current = cfg
 
   const update = useCallback((patch: Partial<CollabSettings>) => {
+    // Only these independent switches may bypass the provider and permission form.
+    if (patch.enabled !== undefined || patch.delegateExecution !== undefined) {
+      try {
+        saveCollabSettings({ ...loadCollabSettings(), ...patch })
+      } catch (e) {
+        toast.error(`保存失败：${String(e)}`)
+        return
+      }
+    } else {
+      setDirty(true)
+    }
     setCfg((cur) => ({ ...cur, ...patch }))
-    setDirty(true)
   }, [])
 
   const refresh = useCallback(async () => {
@@ -1342,7 +1331,6 @@ export function Collaboration() {
         ...DEFAULT_COLLAB_SETTINGS.providerResponsibilityScopes
       }
     })
-    toast.success("已恢复默认职责")
   }, [update])
 
   const handleSave = useCallback(() => {
@@ -1365,7 +1353,12 @@ export function Collaboration() {
         args: item.args.map((arg) => arg.trim()).filter(Boolean)
       }))
     }
-    saveCollabSettings(sanitized)
+    try {
+      saveCollabSettings(sanitized)
+    } catch (e) {
+      toast.error(`保存失败：${String(e)}`)
+      return
+    }
     setCfg(sanitized)
     setArgsDrafts({})
     setDirty(false)

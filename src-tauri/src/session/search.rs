@@ -7,17 +7,15 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::reader::is_internal_generated_event;
-
 use crate::error::{Error, Result};
 
-use super::reader::extract_cwd_from_jsonl;
+use super::reader::{extract_cwd_from_jsonl, is_internal_generated_event, projects_root};
 use super::store::{self, as_i64};
 
 const MAX_BODY_CHARS: usize = 4000;
@@ -113,11 +111,6 @@ fn build_match_expr(query: &str) -> String {
     } else {
         tokens.join(" ")
     }
-}
-
-fn projects_root() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| Error::Other("home dir not found".into()))?;
-    Ok(home.join(".claude").join("projects"))
 }
 
 fn sync_fts_index(conn: &mut Connection) -> Result<()> {
@@ -434,6 +427,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
 
     struct SearchFixture {
         root: PathBuf,

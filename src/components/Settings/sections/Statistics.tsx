@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowLeft,
@@ -72,19 +72,26 @@ export function Statistics() {
   const [mode, setMode] = useState<"list" | "pricing">("list")
   const [pricing, setPricing] = useState<PricingConfig>(() => loadPricing())
 
+  const scan = useRef({ running: false, queued: false })
   const refresh = useCallback(async () => {
-    setLoading(true)
-    try {
-      // 串行扫描：两个命令各自打开 SQLite 写事务，并发会触发 `database is locked`。
-      const u = await scanGlobalUsage()
-      setUsage(u)
-      const c = await scanActivityHeatmap(HEATMAP_DAYS)
-      setCells(c)
-    } catch (e) {
-      toast.error(`扫描失败: ${String(e)}`)
-    } finally {
-      setLoading(false)
+    if (scan.current.running) {
+      scan.current.queued = true
+      return
     }
+    scan.current.running = true
+    setLoading(true)
+    // 两次扫描都会写 SQLite。并发的更新通知只需再扫描一次。
+    do {
+      scan.current.queued = false
+      try {
+        setUsage(await scanGlobalUsage())
+        setCells(await scanActivityHeatmap(HEATMAP_DAYS))
+      } catch (e) {
+        toast.error(`扫描失败：${String(e)}`)
+      }
+    } while (scan.current.queued)
+    scan.current.running = false
+    setLoading(false)
   }, [])
 
   useEffect(() => {

@@ -94,7 +94,7 @@ export function UserInputDialog({ request, onSettled, canSettle }: Props) {
         sessionId: request.session_id,
         requestId: request.request_id,
         transport: request.transport ?? null,
-        response
+        response: { ...response, decisionClassification: response.behavior === "allow" ? "user_temporary" : "user_reject" }
       })
       onSettled(request.request_id)
     } catch (error) {

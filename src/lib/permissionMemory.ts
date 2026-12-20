@@ -1,7 +1,8 @@
 import type { PermissionRequestPayload } from "@/lib/ipc"
 
 const KEY = "claudinal.permission-memory.v1"
-const UNSAFE_CATEGORY_COMMAND_PATTERN = /(\|\||&&|[;|<>`]|[$]\()/
+// Only plain commands qualify for a project-wide category. Shell syntax still prompts.
+const UNSAFE_CATEGORY_COMMAND_PATTERN = /[\r\n;&|<>`$()\\'"]/
 
 export interface PermissionMemoryRule {
   id: string
@@ -17,7 +18,6 @@ export interface PermissionMemoryRule {
 export interface PermissionMemoryCategory {
   id: string
   label: string
-  description: string
   scope: string
   risk: string
 }
@@ -250,73 +250,29 @@ export function classifyPermissionRequestCategory(
   const toolName = requestToolName(request)
   if (toolName !== "bash") return null
   const command = requestCommand(request)
-  if (!command || !isSimpleCommand(command)) return null
-  const tokens = tokenizeCommand(command)
-  if (tokens.length === 0) return null
+  if (!command || UNSAFE_CATEGORY_COMMAND_PATTERN.test(command)) return null
+  const tokens = command.trim().split(/\s+/).map((token) => token.toLowerCase())
   return (
-    classifyPackageManagerCommand(tokens) ??
-    classifyCargoCommand(tokens) ??
+    classifyProjectCheck(tokens) ??
     classifyGitReadCommand(tokens) ??
     classifyFileReadCommand(tokens)
   )
 }
 
-function isSimpleCommand(command: string): boolean {
-  return !UNSAFE_CATEGORY_COMMAND_PATTERN.test(command)
-}
-
-function tokenizeCommand(command: string): string[] {
-  return command
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.replace(/^["']|["']$/g, "").toLowerCase())
-    .filter(Boolean)
-}
-
-function classifyPackageManagerCommand(
-  tokens: string[]
-): PermissionMemoryCategory | null {
-  const manager = tokens[0]
-  if (!["npm", "pnpm", "yarn", "bun"].includes(manager)) return null
-  const action = tokens[1] === "run" ? tokens[2] : tokens[1]
-  if (!action) return null
-  if (
-    ![
-      "build",
-      "check",
-      "lint",
-      "test",
-      "test:unit",
-      "typecheck",
-      "type-check"
-    ].includes(action)
-  ) {
-    return null
+function classifyProjectCheck(tokens: string[]): PermissionMemoryCategory | null {
+  const [manager, subcommand] = tokens
+  if (manager === "cargo") {
+    if (!["build", "check", "clippy", "test"].includes(subcommand)) return null
+  } else {
+    if (!["npm", "pnpm", "yarn", "bun"].includes(manager)) return null
+    const action = subcommand === "run" ? tokens[2] : subcommand
+    if (!["build", "check", "lint", "test", "test:unit", "typecheck", "type-check"].includes(action)) return null
   }
   return {
     id: "bash:project-checks",
-    label: "Bash 项目检查/构建命令",
-    description: "允许常见的 build、test、check、lint、typecheck 命令",
-    scope:
-      "npm、pnpm、yarn、bun 的 build/test/check/lint/typecheck，以及 cargo build/check/clippy/test。",
-    risk:
-      "项目脚本可能写入缓存、生成产物或更新测试快照；只在信任当前项目脚本时启用。"
-  }
-}
-
-function classifyCargoCommand(tokens: string[]): PermissionMemoryCategory | null {
-  if (tokens[0] !== "cargo") return null
-  if (!["build", "check", "clippy", "test"].includes(tokens[1] ?? "")) {
-    return null
-  }
-  return {
-    id: "bash:project-checks",
-    label: "Bash 项目检查/构建命令",
-    description: "允许常见的 build、test、check、lint、typecheck 命令",
-    scope:
-      "npm、pnpm、yarn、bun 的 build/test/check/lint/typecheck，以及 cargo build/check/clippy/test。",
-    risk:
-      "项目脚本可能写入缓存、生成产物或更新测试快照；只在信任当前项目脚本时启用。"
+    label: "项目检查与构建",
+    scope: "npm、pnpm、yarn、bun 的构建、测试和检查，以及 cargo build、check、clippy、test。",
+    risk: "项目脚本可写入文件。只在信任本项目脚本时启用。"
   }
 }
 
@@ -330,15 +286,14 @@ function classifyGitReadCommand(
   }
   return {
     id: "bash:git-read",
-    label: "Bash Git 只读查询命令",
-    description: "允许 git status、diff、log、show 等只读查询",
+    label: "Git 只读查询",
     scope: "git status、diff、log、show、branch 列表、remote 查询等只读查询。",
     risk: "不会覆盖 git remote add、git branch -D、git diff --output 等会改仓库或写文件的命令。"
   }
 }
 
 function isReadOnlyGitCommand(subcommand: string, args: string[]): boolean {
-  if (args.some((arg) => arg === "--output" || arg.startsWith("--output="))) {
+  if (args.some((arg) => /^(--output|--ext-diff|--textconv|--open-files-in-pager)(=|$)/.test(arg))) {
     return false
   }
   if (
@@ -389,10 +344,10 @@ function classifyFileReadCommand(
     return null
   }
   if (command === "find" && hasMutatingFindPredicate(tokens)) return null
+  if (command === "rg" && tokens.some((token) => token === "--pre" || token.startsWith("--pre="))) return null
   return {
     id: "bash:file-read",
-    label: "Bash 文件只读查看命令",
-    description: "允许 ls、cat、rg、grep、find 等只读查看",
+    label: "文件只读查看",
     scope: "ls、cat、rg、grep、head、tail、wc、find 等文件查看命令。",
     risk: "find -delete、find -exec 等可能修改文件或执行命令的形式不会归类。"
   }
@@ -408,6 +363,7 @@ function hasMutatingFindPredicate(tokens: string[]): boolean {
       "-okdir",
       "-fls",
       "-fprint",
+      "-fprint0",
       "-fprintf"
     ].includes(token)
   )

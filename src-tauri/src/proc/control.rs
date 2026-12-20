@@ -82,6 +82,13 @@ pub struct PendingReply {
     rx: Option<oneshot::Receiver<Reply>>,
 }
 impl PendingReply {
+    pub fn frame(&self, request: &Value) -> String {
+        format!(
+            "{}\n",
+            json!({"type":"control_request", "request_id":self.id, "request":request})
+        )
+    }
+
     pub async fn receive(mut self, timeout: std::time::Duration) -> Reply {
         match tokio::time::timeout(timeout, self.rx.take().unwrap()).await {
             Ok(Ok(reply)) => reply,
@@ -217,6 +224,33 @@ mod tests {
 
     fn recorded_reply(id: &str) -> Value {
         recorded_native_reply(id)
+    }
+
+    #[tokio::test]
+    async fn interrupt_frame_uses_its_own_request_id_and_receipt() {
+        let replies = Arc::new(ReplyWaiters::default());
+        let pending = replies.register().unwrap();
+        let settings = replies.register().unwrap();
+        let request = json!({"subtype":"interrupt","cancel_queued":true});
+        let line = pending.frame(&request);
+        assert!(line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({
+                "type":"control_request","request_id":pending.id,"request":request
+            })
+        );
+        let receipt = json!({"still_queued":[],"cancelled":["guide"]});
+        assert!(
+            replies.consume(&json!({"type":"control_response","response":{
+                "subtype":"success","request_id":pending.id,"response":receipt
+            }}))
+        );
+        assert_eq!(
+            pending.receive(Duration::from_millis(100)).await.unwrap(),
+            receipt
+        );
+        assert!(replies.0.lock().unwrap().contains_key(&settings.id));
     }
 
     #[tokio::test]

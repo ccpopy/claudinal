@@ -42,6 +42,8 @@ const GROUPS: GroupDef[] = [
       "model",
       "effortLevel",
       "alwaysThinkingEnabled",
+      "promptCacheTtl",
+      "subagentPromptCacheTtl",
       "language",
       "outputStyle",
       "autoCompactEnabled",

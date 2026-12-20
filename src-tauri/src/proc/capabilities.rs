@@ -32,7 +32,6 @@ pub struct CliCapabilities {
     pub install_kind: String,
     pub fingerprint: String,
     pub evidence: std::collections::BTreeMap<&'static str, &'static str>,
-    pub interrupt: Support,
     pub subagent_text_forwarding: Support,
     pub core_stream: Support,
     pub user_message_replay: Support,
@@ -47,6 +46,7 @@ pub struct CliCapabilities {
     pub settings_probe_evidence: &'static str,
     pub settings_probe_reason: &'static str,
     pub independent_ultracode: Support,
+    pub prompt_cache_ttl: Support,
     pub model_settings: Support,
     pub auto_compact_window: Support,
     pub headless_fast_mode: Support,
@@ -148,24 +148,24 @@ pub fn detect(path: &std::path::Path, version: String, help: &str) -> CliCapabil
                 "nativeUltracodeEffort",
                 "documented version rule: >=2.1.203",
             ),
-            ("interrupt", "runtime confirmation pending"),
             ("subagentTextForwarding", "installed public help; live child event matrix unverified"),
             ("fileCheckpoints", "SDK checkpoint env/rewind contract and link safeguards >=2.1.216; restore success unverified"),
             ("runtimeSettingsControl", "native 2.1.296 get_settings/apply_flag_settings metadata; earlier contract unknown"),
             ("independentUltracode", "documented >=2.1.284; account eligibility unverified"),
+            ("promptCacheTtl", "documented main and subagent TTL settings >=2.1.243"),
             ("modelSettings", "documented per-model effort >=2.1.251"),
             ("autoCompactWindow", "documented per-model window >=2.1.288"),
             ("headlessFastMode", "documented >=2.1.205; actual init/account/provider state required"),
             ("promptSuggestions", "public help; actual suggestions/provider usage unverified"),
             ("contextUsageSummary", "native 2.1.296 explicit summary metadata; model window estimate"),
         ]),
-        interrupt: Support::Unknown,
         subagent_text_forwarding: from_help("--forward-subagent-text", help),
         file_checkpoints: version_at_least(&version, (2, 1, 216)),
         runtime_settings_control: observed_control_support(&version),
         settings_probe_evidence: "version_hint",
         settings_probe_reason: "unprobed",
         independent_ultracode: version_at_least(&version, (2,1,284)),
+        prompt_cache_ttl: version_at_least(&version, (2,1,243)),
         model_settings: version_at_least(&version, (2,1,251)),
         auto_compact_window: version_at_least(&version, (2,1,288)),
         headless_fast_mode: version_at_least(&version, (2,1,205)),
@@ -217,6 +217,14 @@ mod tests {
         );
         assert_eq!(current.runtime_settings_control, Support::Supported);
         assert_eq!(current.file_checkpoints, Support::Supported);
+        assert_eq!(
+            detect(path, "2.1.242".into(), "").prompt_cache_ttl,
+            Support::Unsupported
+        );
+        assert_eq!(
+            detect(path, "2.1.243".into(), "").prompt_cache_ttl,
+            Support::Supported
+        );
         assert_eq!(current.user_message_replay, Support::Supported);
         assert_eq!(current.prompt_suggestions, Support::Supported);
         assert_eq!(current.subagent_text_forwarding, Support::Supported);

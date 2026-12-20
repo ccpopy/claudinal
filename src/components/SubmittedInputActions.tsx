@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import {
   CircleAlert,
   CircleStop,
@@ -40,8 +40,7 @@ export interface SubmissionActions {
   /** Unsent cancelled/failed inputs can be deleted instead of lingering. */
   canDiscard?(id: string): boolean
   discard?(id: string): void
-  resume(id: string): void
-  resumeQueue?(id: string): void
+  resumeQueue(id: string): void
   resumeInput?(id: string): void
   queueState?(id: string): SubmissionQueueState | undefined
   canGuide?(id: string): boolean
@@ -68,10 +67,10 @@ function submissionStatus(message: UIMessage, queue?: SubmissionQueueState): Sub
       text: message.submissionPendingNames?.length ? "附件准备失败，尚未发送" : "本地保存失败，尚未发送"
     }
   }
-  if (state === "delivery_unknown") return { icon: CircleAlert, tone: "error", text: message.submissionError === GUIDE_READ_UNCONFIRMED ? "引导读取未确认" : "连接中断，无法确认是否已接收" }
+  if (state === "delivery_unknown") return { icon: CircleAlert, tone: "error", text: message.delivery === "guide" ? "引导读取未确认" : "无法确认是否已接收" }
   if (state === "failed") return { icon: CircleAlert, tone: "error", text: "未能发送" }
   if (state === "cancelled") return { icon: CircleStop, tone: "muted", text: "已取消，尚未发送" }
-  if (state === "queued") return { icon: Clock, tone: "muted", text: message.delivery === "guide" ? "引导准备中，即将提交" : "排队中，本轮结束后发送" }
+  if (state === "queued") return { icon: Clock, tone: "muted", text: message.delivery === "guide" ? "准备引导" : "本轮结束后发送" }
   if (state === "paused") return { icon: Clock, tone: "muted", text: ({
     not_sent: "上一条尚未发送，队列暂停",
     needs_decision: "等待处理阻塞项，队列暂停",
@@ -106,33 +105,38 @@ function attemptTarget(attempt: NonNullable<UIMessage["attemptDetails"]>[number]
  */
 export function SubmissionFooter({
   message,
-  actions
+  actions,
+  preview
 }: {
   message: UIMessage
   actions: SubmissionActions
+  preview?: ReactNode
 }) {
   const [details, setDetails] = useState(false)
   const payload = actions.payload(message.id)
-  const queue = actions.queueState?.(message.id)
+  const queue = message.deliveryState === "paused" || details ? actions.queueState?.(message.id) : undefined
+  const position = queue ? queue.pendingIds.indexOf(message.id) + 1 : 0
   const status = submissionStatus(message, queue)
   if (!payload || !status) return null
   const state = message.deliveryState
   const unknown = state === "delivery_unknown"
   const queued = state === "queued" || state === "paused"
+  const immediate = state === "queued" && !!actions.guideImmediate?.(message.id)
   const retryable = state === "failed" || state === "cancelled" || unknown
   const saveFailed = message.localState === "save_failed"
-  return <div className="flex w-full max-w-[85%] flex-col items-end gap-1.5">
-    <div className="flex flex-wrap items-center justify-end gap-x-1 gap-y-1">
+  return <div className={cn("flex w-full flex-col items-end gap-1.5", !preview && "max-w-[85%]")}>
+    <div className={cn("flex flex-wrap items-center justify-end gap-1", preview && "w-full")}>
       <span
-        role="status"
+        role="status" title={preview ? status.text : undefined}
         className={cn(
           "mr-1 inline-flex items-center gap-1 text-xs",
           status.tone === "error" ? "text-destructive" : "text-muted-foreground"
         )}
       >
         <status.icon className="size-3.5 shrink-0" aria-hidden />
-        {status.text}
+        {preview ? "已排队" : status.text}
       </span>
+      {preview && <div className="mr-1 min-w-24 flex-1">{preview}</div>}
       {retryable && <Button
         type="button"
         variant="outline"
@@ -146,22 +150,22 @@ export function SubmissionFooter({
       {canEditSubmission(message) && <Button type="button" variant="ghost" size="sm" className={actionClass}
         title="取回输入框编辑，重新发送前不会投递" disabled={actions.canEdit?.(message.id) === false} onClick={() => actions.edit(message.id)}>
         <Pencil className="size-3.5" />
-        编辑
+        <span className={preview ? "sr-only" : undefined}>编辑</span>
       </Button>}
       {actions.canDiscard?.(message.id) && <Button type="button" variant="ghost" size="sm"
         className={cn(actionClass, "hover:bg-destructive/10 hover:text-destructive")} onClick={() => actions.discard?.(message.id)}>
         <Trash2 className="size-3.5" />
         删除
       </Button>}
-      {queued && <Button type="button" variant="ghost" size="sm" className={actionClass} onClick={() => actions.cancel(message.id)}>
+      {queued && <Button type="button" variant="ghost" size="sm" className={actionClass} title="取消排队" onClick={() => actions.cancel(message.id)}>
         <X className="size-3.5" />
-        取消排队
+        <span className={preview ? "sr-only" : undefined}>取消排队</span>
       </Button>}
       {state === "queued" && actions.canGuide?.(message.id) && <Button type="button" variant="outline" size="sm" className={actionClass}
-        title={guideDescription(!!actions.guideImmediate?.(message.id))} onClick={() => actions.guide?.(message.id)}>
-        <CornerDownRight className="size-3.5" />立即引导
+        title={guideDescription(immediate)} onClick={() => actions.guide?.(message.id)}>
+        <CornerDownRight className="size-3.5" />{immediate ? "立即引导" : "补充要求"}
       </Button>}
-      {state === "paused" && <Button type="button" variant="ghost" size="sm" className={actionClass} onClick={() => (actions.resumeQueue ?? actions.resume)(message.id)}>
+      {state === "paused" && <Button type="button" variant="ghost" size="sm" className={actionClass} onClick={() => actions.resumeQueue(message.id)}>
         <SkipForward className="size-3.5" />
         {queue ? `继续队列，共 ${queue.pendingCount} 条` : "继续队列"}
       </Button>}
@@ -203,7 +207,7 @@ export function SubmissionFooter({
       {unknown && message.submissionError !== GUIDE_READ_UNCONFIRMED ? "管道可能已接收部分或全部请求。请检查本会话回复、工具结果及文件差异；再次发送可能重复操作。\n" : ""}
       {message.submissionError || "原文和附件由此对话保留。"}
       {queue?.blockerId ? `\n阻塞输入：${queue.blockerId}` : ""}
-      {queue ? `\n待发送顺序：第 ${queue.pendingIds.indexOf(message.id) + 1} 条，共 ${queue.pendingCount} 条` : ""}
+      {queue && position > 0 ? `\n待发送顺序：第 ${position} 条，共 ${queue.pendingCount} 条` : ""}
       {message.submissionTimings && Object.entries(message.submissionTimings).filter(([key]) => key !== "registered").map(([key, value]) => `\n${({ saved: "保存完成", writeStarted: "开始投递", written: "管道写入完成", firstResponse: "首个响应" } as Record<string, string>)[key]}：${Math.round(value - message.submissionTimings!.registered)} ms`)}
       {`\n输入版本：${message.inputRevision ?? 1}\n尝试记录：${message.attemptDetails?.map((attempt) => `v${attempt.revision} · ${attempt.state} · ${attempt.id}${attemptTarget(attempt)}${attempt.error ? ` · ${attempt.error}` : ""}`).join("\n") ?? message.attemptIds?.join("\n") ?? "历史记录"}`}
     </div>}

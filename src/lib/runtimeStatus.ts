@@ -1,9 +1,9 @@
 import type { ClaudeEvent } from "@/types/events"
 
-export type RuntimePhaseKind = "starting" | "hook" | "permission" | "retry" | "tool" | "thinking" | "responding" | "background" | "completed"
+export type RuntimePhaseKind = "starting" | "guiding" | "hook" | "permission" | "retry" | "tool" | "thinking" | "responding" | "background" | "completed"
 export interface RuntimePhase { kind: RuntimePhaseKind; since: number; activeHookIds?: string[]; detail?: string }
 export const runtimePhaseLabel: Record<RuntimePhaseKind, string> = {
-  starting: "启动中", hook: "等待 hook", permission: "等待权限", retry: "网络重试", tool: "工具运行",
+  starting: "启动中", guiding: "正在接续引导", hook: "等待启动脚本", permission: "等待授权", retry: "等待重试", tool: "正在使用工具",
   thinking: "正在思考", responding: "正在输出", background: "等待后台任务", completed: "已完成"
 }
 export function reduceRuntimePhase(current: RuntimePhase, event: ClaudeEvent, now = Date.now()): RuntimePhase {

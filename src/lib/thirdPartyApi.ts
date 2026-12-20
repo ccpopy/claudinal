@@ -4,7 +4,7 @@ import {
   keychainGet,
   keychainSet,
   readClaudeSettings,
-  writeClaudeSettings
+  patchClaudeSettings
 } from "@/lib/ipc"
 import { emitSettingsBus } from "@/lib/settingsBus"
 
@@ -615,7 +615,7 @@ export function loadThirdPartyApiStore(): ThirdPartyApiStore {
           .filter((p): p is Partial<ThirdPartyApiProvider> => {
             return !!p && typeof p === "object" && !Array.isArray(p)
           })
-          .map((p) => createThirdPartyApiProvider(p))
+          .map((p) => createThirdPartyApiProvider({ ...p, legacyApiKey: !!p.apiKey }))
           .filter(hasProviderContent)
         const storedActiveId =
           typeof obj.activeProviderId === "string"
@@ -634,6 +634,7 @@ export function loadThirdPartyApiStore(): ThirdPartyApiStore {
       const migrated = createThirdPartyApiProvider(
         parsed as Partial<ThirdPartyApiProvider>
       )
+      if (migrated.apiKey) migrated.legacyApiKey = true
       const hasProvider = hasProviderContent(migrated)
       return {
         activeProviderId: hasProvider ? migrated.id : OFFICIAL_PROVIDER_ID,
@@ -685,163 +686,88 @@ interface PersistResult {
   legacyProviderIds: string[]
 }
 
-/**
- * 写入：keychain 可用时把每个 provider 的 apiKey 送进 keychain，localStorage 中清空 apiKey 字段。
- * keychain 不可用或单条失败：apiKey 写回 localStorage 并标 `legacyApiKey: true`，UI 据此显示明文存储警告。
- */
-export async function saveThirdPartyApiStoreAsync(
-  store: ThirdPartyApiStore
-): Promise<PersistResult> {
-  const previous = await loadThirdPartyApiStoreAsync()
-  let kcOk = false
+/** An empty field can mean a locked keychain. Only removing a provider deletes its key. */
+export async function saveThirdPartyApiStoreAsync(store: ThirdPartyApiStore, editedId?: string): Promise<PersistResult> {
+  const previous = loadThirdPartyApiStore()
+  const kcOk = await keychainAvailable().catch(() => false)
+  const changed = new Map<string, string | null>()
+  const providers: ThirdPartyApiProvider[] = []
+  const legacyProviderIds: string[] = []
   try {
-    kcOk = await keychainAvailable()
-  } catch {
-    kcOk = false
-  }
-  const persisted: ThirdPartyApiProvider[] = []
-  const legacyIds: string[] = []
-  let hasSecret = false
-  for (const provider of store.providers) {
-    const sanitized: ThirdPartyApiProvider = { ...provider, legacyApiKey: false }
-    const secret = provider.apiKey.trim()
-    const earlier = previous.providers.find((item) => item.id === provider.id)
-    sanitized.credentialRevision = earlier?.apiKey.trim() === secret
-      ? earlier.credentialRevision ?? provider.credentialRevision
-      : providerId()
-    if (kcOk) {
-      try {
-        if (secret) {
-          await keychainSet(keychainAccountForProvider(provider.id), provider.apiKey)
-          sanitized.apiKey = ""
-          hasSecret = true
-        } else {
-          await keychainDelete(keychainAccountForProvider(provider.id))
-          sanitized.apiKey = ""
-        }
-      } catch {
-        // 单条 keychain 失败 → 单条降级
-        sanitized.apiKey = provider.apiKey
-        sanitized.legacyApiKey = secret ? true : false
-        if (secret) legacyIds.push(provider.id)
+    for (const provider of store.providers) {
+      const earlier = previous.providers.find((item) => item.id === provider.id)
+      const secret = provider.apiKey.trim()
+      if (!secret || (editedId && provider.id !== editedId)) {
+        providers.push({ ...provider, apiKey: earlier?.apiKey ?? "", legacyApiKey: !!earlier?.apiKey,
+          credentialRevision: earlier?.credentialRevision })
+        continue
       }
-    } else if (secret) {
-      sanitized.apiKey = provider.apiKey
-      sanitized.legacyApiKey = true
-      legacyIds.push(provider.id)
-    } else {
-      sanitized.apiKey = ""
+
+      const account = keychainAccountForProvider(provider.id)
+      const previousKey = kcOk ? await keychainGet(account) : null
+      const oldSecret = earlier?.apiKey || previousKey
+      const credentialRevision = oldSecret?.trim() === secret
+        ? earlier?.credentialRevision ?? provider.credentialRevision
+        : providerId()
+      let stored = kcOk
+      if (kcOk && previousKey !== secret) {
+        try {
+          await keychainSet(account, secret)
+          changed.set(account, previousKey)
+        } catch {
+          stored = false
+        }
+      }
+      if (!stored) legacyProviderIds.push(provider.id)
+      providers.push({ ...provider, credentialRevision, apiKey: stored ? "" : secret, legacyApiKey: !stored })
     }
-    persisted.push(sanitized)
+    saveThirdPartyApiStore({ activeProviderId: store.activeProviderId, providers })
+  } catch (error) {
+    // Never leave a newly entered key paired with the old endpoint after a failed save.
+    for (const [account, old] of changed) {
+      if (old === null) await keychainDelete(account)
+      else await keychainSet(account, old)
+    }
+    throw error
   }
-  try {
-    localStorage.setItem(
-      KEY,
-      JSON.stringify({
-        activeProviderId: store.activeProviderId,
-        providers: persisted
-      })
-    )
-    emitSettingsBus("thirdPartyApi")
-  } catch {
-    // ignore
-  }
-  if (legacyIds.length > 0) {
-    return { stored: "localstorage", legacyProviderIds: legacyIds }
-  }
-  if (hasSecret) {
-    return { stored: "keychain", legacyProviderIds: [] }
-  }
-  return { stored: "empty", legacyProviderIds: [] }
+  const stored = legacyProviderIds.length ? "localstorage" : store.providers.some((p) => p.apiKey.trim()) ? "keychain" : "empty"
+  return { stored, legacyProviderIds }
 }
 
-/**
- * 同步保存：仅写非敏感字段（apiKey 字段被强制清空）。
- * 用于 settings bus 同步广播或不涉及密钥变更的快速保存。
- * 真正涉及 apiKey 的写入必须走 `saveThirdPartyApiStoreAsync`。
- */
+/** Metadata-only changes must never copy hydrated keychain values into browser storage. */
 export function saveThirdPartyApiStore(store: ThirdPartyApiStore) {
-  try {
-    const persisted = store.providers.map((provider) => ({
-      ...provider,
-      apiKey: provider.legacyApiKey ? provider.apiKey : "",
-      legacyApiKey: provider.legacyApiKey ?? false
-    }))
-    localStorage.setItem(
-      KEY,
-      JSON.stringify({
-        activeProviderId: store.activeProviderId,
-        providers: persisted
-      })
-    )
-    emitSettingsBus("thirdPartyApi")
-  } catch {
-    // ignore
-  }
+  const providers = store.providers.map((provider) => ({
+    ...provider,
+    apiKey: provider.legacyApiKey ? provider.apiKey : ""
+  }))
+  localStorage.setItem(KEY, JSON.stringify({ activeProviderId: store.activeProviderId, providers }))
+  emitSettingsBus("thirdPartyApi")
+}
+
+function selectedProvider(providerId?: string) {
+  const store = loadThirdPartyApiStore()
+  const selectedId = providerId ?? store.activeProviderId
+  if (selectedId === OFFICIAL_PROVIDER_ID) return
+  const provider = store.providers.find((p) => p.id === selectedId)
+  if (!provider) throw new Error("提交时选择的提供商已不存在，请按当前配置重试")
+  return provider
 }
 
 export function loadThirdPartyApiConfig(providerId?: string): ThirdPartyApiConfig {
-  const store = loadThirdPartyApiStore()
-  const selectedId = providerId ?? store.activeProviderId
-  if (selectedId === OFFICIAL_PROVIDER_ID) {
-    return {
-      ...DEFAULT_THIRD_PARTY_API,
-      enabled: false,
-      models: { ...DEFAULT_THIRD_PARTY_API.models },
-      modelSupports1m: { ...DEFAULT_THIRD_PARTY_API.modelSupports1m }
-    }
-  }
-  const active = store.providers.find((p) => p.id === selectedId)
-  if (!active) {
-    if (providerId) throw new Error("提交时选择的提供商已不存在，请按当前配置重试")
-    return {
-      ...DEFAULT_THIRD_PARTY_API,
-      enabled: false,
-      models: { ...DEFAULT_THIRD_PARTY_API.models },
-      modelSupports1m: { ...DEFAULT_THIRD_PARTY_API.modelSupports1m }
-    }
-  }
-  return { ...normalizeThirdPartyApiConfig(active), enabled: true }
+  const provider = selectedProvider(providerId)
+  return { ...normalizeThirdPartyApiConfig(provider), enabled: !!provider }
 }
 
 export async function loadThirdPartyApiConfigAsync(providerId?: string): Promise<ThirdPartyApiConfig> {
-  const store = loadThirdPartyApiStore()
-  const selectedId = providerId ?? store.activeProviderId
-  if (selectedId === OFFICIAL_PROVIDER_ID) {
-    return {
-      ...DEFAULT_THIRD_PARTY_API,
-      enabled: false,
-      models: { ...DEFAULT_THIRD_PARTY_API.models },
-      modelSupports1m: { ...DEFAULT_THIRD_PARTY_API.modelSupports1m }
-    }
-  }
-  const active = store.providers.find((p) => p.id === selectedId)
-  if (!active) {
-    if (providerId) throw new Error("提交时选择的提供商已不存在，请按当前配置重试")
-    return {
-      ...DEFAULT_THIRD_PARTY_API,
-      enabled: false,
-      models: { ...DEFAULT_THIRD_PARTY_API.models },
-      modelSupports1m: { ...DEFAULT_THIRD_PARTY_API.modelSupports1m }
-    }
-  }
-  let kcOk = false
-  try {
-    kcOk = await keychainAvailable()
-  } catch {
-    kcOk = false
-  }
-  const hydrated = await hydrateProviderApiKey(active, kcOk)
-  return { ...normalizeThirdPartyApiConfig(hydrated), enabled: true }
+  const provider = selectedProvider(providerId)
+  if (!provider) return normalizeThirdPartyApiConfig({ enabled: false })
+  const hydrated = await hydrateProviderApiKey(provider, await keychainAvailable().catch(() => false))
+  return { ...hydrated, enabled: true }
 }
 
 /** 单独删除某个 provider 在 keychain 中的密钥；删 provider 时调用，幂等。 */
 export async function deleteProviderApiKey(providerId: string): Promise<void> {
-  try {
-    await keychainDelete(keychainAccountForProvider(providerId))
-  } catch {
-    // 静默；keychain 不可用 / 条目不存在都视作完成
-  }
+  await keychainDelete(keychainAccountForProvider(providerId))
 }
 
 /**
@@ -911,19 +837,10 @@ export function clearManagedClaudeEnv(
 export async function cleanupManagedGlobalClaudeSettings(): Promise<boolean> {
   const raw = await readClaudeSettings("global")
   if (!isRecord(raw)) return false
-  const rawEnv = isRecord(raw.env) ? raw.env : {}
   const env = normalizeEnvRecord(raw.env)
   if (!hasClaudinalManagedThirdPartyEnv(env)) return false
 
-  const next: Record<string, unknown> = { ...raw }
-  const cleanedEnv = { ...rawEnv }
-  for (const key of MANAGED_ENV_KEYS) delete cleanedEnv[key]
-  if (Object.keys(cleanedEnv).length > 0) {
-    next.env = cleanedEnv
-  } else {
-    delete next.env
-  }
-  await writeClaudeSettings("global", next)
+  await patchClaudeSettings("global", { env: Object.fromEntries(MANAGED_ENV_KEYS.map((key) => [key, null])) })
   emitSettingsBus("composerPrefs")
   return true
 }

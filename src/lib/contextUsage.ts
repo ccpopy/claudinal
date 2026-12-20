@@ -13,7 +13,8 @@ const tokens = (value: unknown) => typeof value === "number" && Number.isSafeInt
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 
 /**
- * Same formula as the CLI status line's `context_window.used_percentage`:
+ * Prefer the latest local summary (invalidated on input/model change/compaction).
+ * While streaming, use the same formula as the CLI status line's `context_window.used_percentage`:
  * input + cache creation + cache read from the latest response, output excluded.
  * The window comes from the CLI's local summary or exact-model result metadata.
  * A model name alone cannot establish its effective window (settings can cap it).
@@ -24,12 +25,14 @@ export function liveContextUsage(
   model: string | null | undefined,
   official: boolean
 ): LiveContextUsage | null {
-  let usedTokens: number | undefined
+  const currentSummary = summary?.model && model && summary.model !== model ? null : summary
+  let usedTokens = currentSummary?.usedTokens
   let responseModel = model
-  for (let index = entries.length - 1; index >= 0; index--) {
+  for (let index = entries.length - 1; usedTokens === undefined && index >= 0; index--) {
     const entry = entries[index]
     if (entry.kind === "unknown" && record(entry.raw)?.subtype === "compact_boundary") break
     if (entry.kind !== "message" || entry.role !== "assistant" || !entry.usage) continue
+    if (official && model?.startsWith("claude-") && entry.model && entry.model !== model) return null
     const usage = entry.usage
     const input = tokens(usage.input_tokens)
     if (input === undefined) continue
@@ -37,11 +40,7 @@ export function liveContextUsage(
     responseModel = entry.model ?? model
     break
   }
-  const currentSummary = summary?.model && responseModel && summary.model !== responseModel ? null : summary
-  if (usedTokens === undefined) {
-    if (currentSummary?.usedTokens === undefined) return null
-    usedTokens = currentSummary.usedTokens
-  }
+  if (usedTokens === undefined) return null
   let contextWindow = official && currentSummary?.windowKnown ? currentSummary.contextWindow : undefined
   if (!contextWindow && official && responseModel) {
     for (let index = entries.length - 1; index >= 0; index--) {
@@ -54,7 +53,8 @@ export function liveContextUsage(
   return {
     usedTokens,
     contextWindow,
-    percent: contextWindow ? Math.max(0, Math.min(100, Math.round(usedTokens / contextWindow * 100))) : undefined,
+    percent: contextWindow ? (currentSummary?.usedTokens !== undefined && currentSummary.percentage !== undefined
+      ? currentSummary.percentage : Math.max(0, Math.min(100, Math.round(usedTokens / contextWindow * 100)))) : undefined,
     compactThreshold: official && currentSummary?.windowKnown && currentSummary.isAutoCompactEnabled !== false ? currentSummary.autoCompactThreshold : undefined
   }
 }

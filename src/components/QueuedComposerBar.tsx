@@ -15,11 +15,12 @@ export function QueuedComposerBar({ messages, actions }: {
   actions: SubmissionActions
 }) {
   if (!messages.length) return null
+  const pendingCount = messages.length > 1 ? actions.queueState?.(messages[0].id)?.pendingCount ?? messages.length : 0
   return <section aria-label="待发送消息" className="mx-auto max-w-3xl rounded-xl border-[0.5px] bg-card/95 xl:max-w-4xl 2xl:max-w-5xl">
-    <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
+    {pendingCount > 0 && <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
       <Clock3 className="size-3.5" aria-hidden />待发送
-      <span className="rounded-full bg-muted px-1.5 leading-5 tabular-nums">{messages.length}</span>
-    </div>
+      <span className="rounded-full bg-muted px-1.5 leading-5 tabular-nums">{pendingCount}</span>
+    </div>}
     <div className="max-h-64 overflow-y-auto divide-y-[0.5px]">
       {messages.map((message) => <QueuedRow key={message.id} message={message} actions={actions} />)}
     </div>
@@ -30,7 +31,7 @@ function QueuedRow({ message, actions }: { message: UIMessage; actions: Submissi
   const [expanded, setExpanded] = useState(false)
   const text = message.blocks.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n")
   const attachments = message.blocks.filter((block) => block.type === "image" || block.type === "attachment")
-  return <div className="flex flex-col items-end gap-1.5 px-3 py-2">
+  const preview = <>
     <button type="button" aria-label="展开或收起待发送内容" aria-expanded={expanded}
       className="flex w-full items-start gap-2 text-left text-sm" onClick={() => setExpanded((value) => !value)}>
       <span className={expanded ? "min-w-0 flex-1 whitespace-pre-wrap break-words" : "min-w-0 flex-1 truncate"}>{text || "附件消息"}</span>
@@ -40,8 +41,13 @@ function QueuedRow({ message, actions }: { message: UIMessage; actions: Submissi
     {expanded && !!attachments.length && <p className="w-full break-words text-xs text-muted-foreground">
       {attachments.map((block) => block.attachmentName ?? block.imageAlt ?? "图片").join("、")}
     </p>}
-    {hasSubmissionFooter(message, actions)
-      ? <SubmissionFooter message={message} actions={actions} />
+  </>
+  const footer = hasSubmissionFooter(message, actions)
+  const compact = footer && message.deliveryState === "queued" && message.localState !== "save_failed"
+  return <div className="flex flex-col items-end gap-1.5 px-3 py-2">
+    {!compact && preview}
+    {footer
+      ? <SubmissionFooter message={message} actions={actions} preview={compact ? preview : undefined} />
       : <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <span role="status">{deliveryLabel[message.deliveryState ?? "preparing"]}</span>
         <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => actions.cancel(message.id)}>取消排队</Button>

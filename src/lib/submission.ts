@@ -1,3 +1,5 @@
+import type { ClaudeEvent } from "@/types/events"
+import type { SubmittedInput } from "./submissionCoordinator"
 import { originKind } from "./messageOrigin"
 
 /** UI registration transfers ownership, without claiming durability. */
@@ -10,7 +12,14 @@ export type SubmitOutcome =
 export type LocalState = "saving" | "saved" | "save_failed"
 export type RunState = "idle" | "running" | "cancelling" | "cancelled" | "done" | "failed"
 
-/** Newer CLI results identify every input consumed by that turn, including guides. */
+/** message_stop can discard the entire response or just the unfinished suffix. */
+export function abandonedBlockIndex(marker: unknown, messageId?: string): number | undefined {
+  if (!messageId || !marker || typeof marker !== "object") return
+  const { api_message_id, from_block_index: index } = marker as Record<string, unknown>
+  if (api_message_id === messageId && typeof index === "number" && Number.isSafeInteger(index) && index >= 0) return index
+}
+
+/** CLI results identify every input consumed by that turn, including guides. */
 export function eventInputIds(event: unknown): string[] | undefined {
   if (!event || typeof event !== "object") return undefined
   const value = event as Record<string, unknown>
@@ -55,6 +64,27 @@ export function isBackgroundBatchReceipt(event: unknown): boolean {
 }
 
 export const GUIDE_READ_UNCONFIRMED = "本次结果未确认读取此引导（可能被 UserPromptSubmit hook 拦截，或回执尚未到达）"
+
+/**
+ * When priority=now arrives before the first content, Claude Code reports an
+ * aborted reply as error_during_execution. Only the interrupted input settles.
+ * The guide still needs its own receipt and result.
+ */
+export function normalizeGuideHandoff(
+  event: ClaudeEvent,
+  inputs: readonly Pick<SubmittedInput<unknown>, "attemptId" | "mode" | "runState">[]
+): ClaudeEvent {
+  if (event.type !== "result" || event.terminal_reason !== "aborted_streaming"
+    || event.is_error !== true || event.subtype !== "error_during_execution"
+    || originKind(event) !== "human" || event.error || event.result || event.api_error_status || event.stop_reason
+    || typeof event.queued_turn_count !== "number" || !(event.queued_turn_count > 0)
+    || !Array.isArray(event.errors) || !event.errors.length
+    || !event.errors.every((line) => typeof line === "string" && line.startsWith("[ede_diagnostic]"))) return event
+  const ids = eventInputIds(event)
+  if (!ids?.length || !inputs.some((input) => input.runState === "running" && ids.includes(input.attemptId))
+    || !inputs.some((input) => input.mode === "guide" && input.runState === "running" && !ids.includes(input.attemptId))) return event
+  return { ...event, is_error: false, subtype: "success", errors: [] }
+}
 
 export interface GuideResultOutcome {
   /** Queued or already received for a subsequent stage. */

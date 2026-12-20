@@ -10,7 +10,7 @@ use super::capabilities::{self, Support};
 use super::control::{unsupported_response, ControlReceipts, ReplyWaiters};
 use super::diagnostics::{Diagnostics, RuntimeDiagnostics};
 use super::metadata_probe;
-use super::runtime_controls::{self, Activity, Preview};
+use super::runtime_controls::{self, Activity, InterruptOutcome, Preview};
 use super::supervisor::{supervise_with_close, ProcessTree};
 use super::transport::{read_line, write_frame, WriteFailure, MAX_EVENT_BYTES, MAX_INPUT_BYTES};
 use dashmap::{DashMap, DashSet};
@@ -30,7 +30,7 @@ use crate::proc::spawn::{
 
 #[derive(Default)]
 pub struct SpawnOptions {
-    pub runtime_id: Option<String>,
+    pub runtime_id: String,
     pub fork_session: bool,
     pub resume_session_at: Option<String>,
     pub cwd: PathBuf,
@@ -45,8 +45,6 @@ pub struct SpawnOptions {
     pub mcp_config: Option<String>,
     pub computer_use_enabled: bool,
     pub settings_json: Option<String>,
-    pub file_checkpointing: Option<bool>,
-    pub forward_subagent_text: Option<bool>,
     pub prompt_suggestions: Option<bool>,
     pub ultracode: Option<bool>,
     pub fast_mode: Option<bool>,
@@ -84,6 +82,12 @@ struct TitleLaunch {
 }
 
 impl Session {
+    fn activity(&self) -> Result<std::sync::MutexGuard<'_, Activity>> {
+        self.activity
+            .lock()
+            .map_err(|_| Error::Other("runtime activity lock poisoned".into()))
+    }
+
     fn close(&self, reason: &str) {
         self.desktop.revoke(reason);
         self.available.store(false, Ordering::Release);
@@ -254,29 +258,15 @@ impl Manager {
 
     pub async fn refresh_capabilities(
         &self,
-        session_id: Option<&str>,
         refresh: bool,
     ) -> Result<capabilities::CliCapabilities> {
-        if let Some(id) = session_id {
-            return self
-                .sessions
-                .get(id)
-                .map(|session| session.capabilities.clone())
-                .ok_or_else(|| Error::Other("会话已结束".into()));
-        }
         let (claude, version) = resolve_claude().await?;
         let help = claude_help_cached(&claude, &version, &self.claude_help_cache)
             .await
             .unwrap_or_default();
-        let mut caps = capabilities::detect(&claude, version, &help);
-        if refresh {
-            self.metadata_cache.refresh(&caps.fingerprint).await;
-        }
-        self.metadata_cache
-            .get(&claude, &caps.fingerprint)
-            .await
-            .apply(&mut caps);
-        Ok(caps)
+        Ok(self
+            .detect_capabilities(&claude, version, &help, refresh)
+            .await)
     }
 
     async fn detect_capabilities(
@@ -284,8 +274,12 @@ impl Manager {
         claude: &Path,
         version: String,
         help: &str,
+        refresh: bool,
     ) -> capabilities::CliCapabilities {
         let mut caps = capabilities::detect(claude, version, help);
+        if refresh {
+            self.metadata_cache.refresh(&caps.fingerprint).await;
+        }
         self.metadata_cache
             .get(claude, &caps.fingerprint)
             .await
@@ -293,13 +287,13 @@ impl Manager {
         caps
     }
 
-    pub async fn spawn(&self, app: AppHandle, mut opts: SpawnOptions) -> Result<String> {
-        let runtime = opts
-            .runtime_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+    pub async fn spawn(
+        &self,
+        app: AppHandle,
+        opts: SpawnOptions,
+    ) -> Result<capabilities::CliCapabilities> {
+        let runtime = opts.runtime_id.clone();
         self.reserve_runtime_id(&runtime)?;
-        opts.runtime_id = Some(runtime.clone());
         let launch = Arc::new(PendingLaunch {
             desktop: Arc::new(RuntimeDesktop {
                 app: app.clone(),
@@ -338,56 +332,37 @@ impl Manager {
         app: AppHandle,
         mut opts: SpawnOptions,
         launch: Arc<PendingLaunch>,
-    ) -> Result<String> {
+    ) -> Result<capabilities::CliCapabilities> {
         let desktop = launch.desktop.clone();
         launch.cancellation.ensure_active()?;
         let (claude, version) = resolve_claude().await?;
         launch.cancellation.ensure_active()?;
-        self.diagnostics.installation(
-            opts.runtime_id.as_deref().unwrap_or_default(),
-            &claude,
-            &version,
-        );
+        self.diagnostics
+            .installation(&opts.runtime_id, &claude, &version);
         // Missing help entries are unknown, not evidence that core streaming is unsupported.
         let help = claude_help_cached(&claude, &version, &self.claude_help_cache)
             .await
             .unwrap_or_default();
         let caps = self
-            .detect_capabilities(&claude, version.clone(), &help)
+            .detect_capabilities(&claude, version.clone(), &help, false)
             .await;
         launch.cancellation.ensure_active()?;
         configure_session_settings_for_capabilities(&mut opts, &caps)?;
-        let checkpoints_enabled = opts.file_checkpointing.unwrap_or(true)
-            && caps.file_checkpoints == Support::Supported
+        let checkpoints_enabled = caps.file_checkpoints == Support::Supported
             && caps.user_message_replay == Support::Supported;
-        if opts.file_checkpointing == Some(true) && !checkpoints_enabled {
-            return Err(Error::Other(
-                "当前 CLI 的文件检查点及用户 UUID 回放能力尚未确认".into(),
-            ));
-        }
         if opts.effort.as_deref() == Some("ultracode")
-            && capabilities::version_at_least(&version, (2, 1, 203)) != Support::Supported
+            && caps.native_ultracode_effort != Support::Supported
         {
             return Err(Error::Other(
                 "当前 CLI 尚未确认支持原生 ultracode，请选择其他思考强度".into(),
             ));
         }
-        if opts.fork_session
-            && capabilities::detect(&claude, version.clone(), &help).fork_session
-                != Support::Supported
-        {
+        if opts.fork_session && caps.fork_session != Support::Supported {
             return Err(Error::Other(
                 "当前 CLI 的历史分支能力尚未确认，原会话已保留".into(),
             ));
         }
-        let session_id = opts
-            .runtime_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        Uuid::parse_str(&session_id).map_err(|_| Error::Other("invalid runtime id".into()))?;
-        if self.sessions.contains_key(&session_id) {
-            return Err(Error::Other("runtime already exists".into()));
-        }
+        let session_id = opts.runtime_id.clone();
         let runtime_settings_file = opts
             .settings_json
             .as_deref()
@@ -444,20 +419,14 @@ impl Manager {
                 "When delegating, continue with the same available agent for follow-ups. Give related agents concise findings and evidence references. Fork only when substantial shared history is needed. Give independent reviewers the question and raw evidence so they can form their own conclusions.",
             );
         }
-        if capabilities::from_help("--include-hook-events", &help) == Support::Supported {
+        if caps.hook_events == Support::Supported {
             cmd.arg("--include-hook-events");
         }
-        if capabilities::from_help("--replay-user-messages", &help) == Support::Supported {
-            cmd.arg("--replay-user-messages");
-        } else if checkpoints_enabled {
+        if caps.user_message_replay == Support::Supported {
             cmd.arg("--replay-user-messages");
         }
-        if opts.forward_subagent_text.unwrap_or(true)
-            && caps.subagent_text_forwarding == Support::Supported
-        {
+        if caps.subagent_text_forwarding == Support::Supported {
             cmd.arg("--forward-subagent-text");
-        } else if opts.forward_subagent_text == Some(true) {
-            return Err(Error::Other("当前 CLI 未确认支持子代理文本转发".into()));
         }
         if caps.prompt_suggestions == Support::Supported {
             cmd.arg("--prompt-suggestions")
@@ -466,8 +435,6 @@ impl Manager {
                 } else {
                     "false"
                 });
-        } else if opts.prompt_suggestions == Some(true) {
-            return Err(Error::Other("当前 CLI 未确认支持输入建议".into()));
         }
 
         if let Some(model) = &opts.model {
@@ -568,7 +535,7 @@ impl Manager {
         let (done_tx, done_rx) = watch::channel(false);
         let session = Arc::new(Session {
             desktop,
-            capabilities: caps,
+            capabilities: caps.clone(),
             stdin: Mutex::new(stdin),
             available: AtomicBool::new(true),
             stop: stop_tx,
@@ -608,6 +575,7 @@ impl Manager {
                     reason: "stdout_closed",
                 };
                 let mut reader = BufReader::new(stdout);
+                let stream_clock = std::time::Instant::now();
                 let mut malformed = 0;
                 loop {
                     match read_line(&mut reader, MAX_EVENT_BYTES).await {
@@ -617,7 +585,15 @@ impl Manager {
                                 continue;
                             }
                             match serde_json::from_str::<Value>(trimmed) {
-                                Ok(value) => {
+                                Ok(mut value) => {
+                                    // Timestamp before IPC. A busy or background WebView may receive
+                                    // several chunks together even when stdout was well paced.
+                                    if value.get("type").and_then(Value::as_str)
+                                        == Some("stream_event")
+                                    {
+                                        value["claudinalStreamMs"] =
+                                            json!(stream_clock.elapsed().as_millis() as u64);
+                                    }
                                     if runtime_event_revokes_desktop(&value) {
                                         session.desktop.revoke("turn_error");
                                     }
@@ -929,17 +905,16 @@ impl Manager {
             }
             return Err(error);
         }
-        Ok(session_id)
+        Ok(caps)
     }
 
     pub async fn send(
         &self,
         session_id: &str,
         content_blocks: Value,
-        client_message_id: Option<String>,
+        id: String,
         delivery: UserDelivery,
     ) -> Result<()> {
-        let id = client_message_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         Uuid::parse_str(&id).map_err(|_| Error::Other("invalid client message id".into()))?;
         let session = self
             .sessions
@@ -955,12 +930,9 @@ impl Manager {
                     message: "会话已结束，尚未发送".into(),
                 })
             })?;
-        let guide_support = match delivery {
-            UserDelivery::GuideNow => session.capabilities.immediate_guide,
-            UserDelivery::GuideNext => session.capabilities.mid_turn_input,
-            _ => Support::Supported,
-        };
-        if guide_support != Support::Supported {
+        if delivery == UserDelivery::Guide
+            && session.capabilities.mid_turn_input != Support::Supported
+        {
             return Err(Error::Delivery(DeliveryError {
                 code: "mid_turn_unverified".into(),
                 phase: "prepare".into(),
@@ -982,12 +954,7 @@ impl Manager {
                 "runtime submission limit reached; start a new runtime".into(),
             ));
         }
-        let payload = user_message_payload(
-            &id,
-            content_blocks,
-            delivery,
-            &session.capabilities.resolved_version,
-        );
+        let payload = user_message_payload(&id, content_blocks, delivery, &session.capabilities);
         let result = self.write_json_lines(session_id, vec![payload]).await;
         match &result {
             Ok(()) => {
@@ -999,23 +966,6 @@ impl Manager {
             _ => {}
         }
         result
-    }
-
-    pub async fn send_skill_invocation(
-        &self,
-        session_id: &str,
-        command_text: String,
-    ) -> Result<()> {
-        let command_payload = json!({
-            "type": "user",
-            "uuid": Uuid::new_v4().to_string(),
-            "message": {
-                "role": "user",
-                "content": command_text
-            }
-        });
-        self.write_json_lines(session_id, vec![command_payload])
-            .await
     }
 
     pub async fn resolve_control_request(
@@ -1055,33 +1005,50 @@ impl Manager {
         result
     }
 
-    /// 软中断当前回合：向会话 stdin 写一行 interrupt control_request（等价 TUI Esc）。
-    /// CLI 进程与会话保活，被中断回合仍会产出 result 事件；
-    /// 与 resolve_control_request 同向（GUI → CLI stdin），强杀路径见 stop。
-    pub async fn interrupt(&self, session_id: &str) -> Result<()> {
+    pub async fn interrupt(
+        &self,
+        session_id: &str,
+        cancel_queued: bool,
+    ) -> Result<InterruptOutcome> {
         self.cancel_pending_launch(session_id, "interrupt_requested");
-        let payload = json!({
-            "type": "control_request",
-            "request_id": Uuid::new_v4().to_string(),
-            "request": { "subtype": "interrupt" }
-        });
-        let session = self.sessions.get(session_id).map(|entry| entry.clone());
-        let Some(session) = session else {
-            return Ok(());
+        let Some(session) = self.sessions.get(session_id).map(|entry| entry.clone()) else {
+            return Ok(InterruptOutcome::Stopped);
         };
         session.desktop.revoke("interrupt_requested");
-        // Never wait behind a blocked input frame. The supervisor can close the
-        // process independently; inserting control bytes into that frame is unsafe.
-        let result = if let Ok(mut stdin) = session.stdin.try_lock() {
-            let body = format!("{}\n", serde_json::to_string(&payload)?);
-            Some(write_frame(&mut *stdin, body.as_bytes(), Duration::from_secs(1)).await)
-        } else {
-            None
+        let request = session.activity()?.interrupt_request(cancel_queued);
+        let Some(request) = request else {
+            // Plain interrupt can execute a pending guide immediately after stopping.
+            session.close("cannot_cancel_queued");
+            return Ok(InterruptOutcome::Stopped);
         };
-        match result {
-            Some(Ok(())) => Ok(()),
-            _ => self.stop(session_id).await,
+        let pending = session.replies.register().map_err(Error::Other)?;
+        {
+            // Never queue a stop behind a blocked or partial stdin frame.
+            let Ok(mut stdin) = session.stdin.try_lock() else {
+                session.close("interrupt_write_busy");
+                return Ok(InterruptOutcome::Stopped);
+            };
+            if write_frame(
+                &mut *stdin,
+                pending.frame(&request).as_bytes(),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+            {
+                session.close("interrupt_write_failed");
+                return Ok(InterruptOutcome::Stopped);
+            }
         }
+        let reply = pending
+            .receive(Duration::from_secs(3))
+            .await
+            .map_err(Error::Other)?;
+        let outcome = session.activity()?.apply_interrupt(reply, cancel_queued)?;
+        if outcome == InterruptOutcome::Stopped {
+            session.close("input_survived_interrupt");
+        }
+        Ok(outcome)
     }
 
     fn control_session(&self, session_id: &str, native_contract: bool) -> Result<Arc<Session>> {
@@ -1105,14 +1072,13 @@ impl Manager {
         }
         let pending = session.replies.register().map_err(Error::Other)?;
         let request_id = pending.id.clone();
-        let mutation = request.get("subtype").and_then(Value::as_str)
-            == Some("apply_flag_settings")
-            || (request.get("subtype").and_then(Value::as_str) == Some("rewind_files")
-                && request.get("dry_run").and_then(Value::as_bool) == Some(false));
-        let body = format!(
-            "{}\n",
-            json!({"type":"control_request", "request_id":request_id, "request":request})
-        );
+        let mutation = matches!(
+            request.get("subtype").and_then(Value::as_str),
+            Some("apply_flag_settings" | "set_model")
+        ) || (request.get("subtype").and_then(Value::as_str)
+            == Some("rewind_files")
+            && request.get("dry_run").and_then(Value::as_bool) == Some(false));
+        let body = pending.frame(&request);
         if body.len() > 1024 * 1024 {
             return Err(Error::Other("CLI 控制请求超过大小限制".into()));
         }
@@ -1136,7 +1102,13 @@ impl Manager {
                 ));
             }
         }
-        match pending.receive(Duration::from_secs(10)).await {
+        // Claude Code 2.1.307+ allows 15s for the provider to confirm a model.
+        let timeout = if request["subtype"] == "set_model" {
+            20
+        } else {
+            10
+        };
+        match pending.receive(Duration::from_secs(timeout)).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 if mutation {
@@ -1163,10 +1135,7 @@ impl Manager {
     }
 
     fn ensure_idle(session: &Session) -> Result<()> {
-        let activity = session
-            .activity
-            .lock()
-            .map_err(|_| Error::Other("runtime activity lock poisoned".into()))?;
+        let activity = session.activity()?;
         if !activity.idle() {
             return Err(Error::Other(
                 "请等待本轮、后台任务和权限请求结束后再操作".into(),
@@ -1175,14 +1144,17 @@ impl Manager {
         Ok(())
     }
 
+    pub async fn runtime_models(&self, session_id: &str) -> Result<Value> {
+        let session = self.control_session(session_id, false)?;
+        let raw = Self::request_control(&session, json!({"subtype":"list_models"})).await?;
+        runtime_controls::models_reply(&raw)
+    }
+
     pub async fn runtime_settings(&self, session_id: &str) -> Result<Value> {
         let session = self.control_session(session_id, false)?;
         let raw = Self::request_control(&session, json!({"subtype":"get_settings"})).await?;
         runtime_controls::validate_settings_reply(&raw)?;
-        let activity = session
-            .activity
-            .lock()
-            .map_err(|_| Error::Other("runtime activity lock poisoned".into()))?;
+        let activity = session.activity()?;
         Ok(runtime_controls::settings_reply(&raw, &activity))
     }
 
@@ -1190,8 +1162,14 @@ impl Manager {
         &self,
         session_id: &str,
         mut settings: Value,
+        model: Option<String>,
     ) -> Result<Value> {
         let session = self.control_session(session_id, false)?;
+        if let Some(model) = &model {
+            if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+                return Err(Error::Other("模型名称无效".into()));
+            }
+        }
         runtime_controls::validate_settings_for_capabilities(&settings, &session.capabilities)?;
         let _guard = session
             .mutation_gate
@@ -1219,12 +1197,27 @@ impl Manager {
             }
             settings["modelSettings"] = Value::Object(models);
         }
+        let selected_model = if let Some(model) = model {
+            let reply =
+                Self::request_control(&session, json!({"subtype":"set_model", "model":model}))
+                    .await?;
+            Some(
+                reply["model"]
+                    .as_str()
+                    .ok_or_else(|| Error::Other("CLI 未确认切换后的模型".into()))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let fast_changed = settings.get("fastMode").is_some();
-        Self::request_control(
-            &session,
-            json!({"subtype":"apply_flag_settings", "settings":settings}),
-        )
-        .await?;
+        if settings != json!({}) {
+            Self::request_control(
+                &session,
+                json!({"subtype":"apply_flag_settings", "settings":settings}),
+            )
+            .await?;
+        }
         if let Ok(mut activity) = session.activity.lock() {
             activity.epoch = activity.epoch.saturating_add(1);
             activity.preview = None;
@@ -1234,7 +1227,14 @@ impl Manager {
             }
         }
         let raw = match Self::request_control(&session, json!({"subtype":"get_settings"})).await {
-            Ok(raw) if runtime_controls::validate_settings_reply(&raw).is_ok() => raw,
+            Ok(raw)
+                if runtime_controls::validate_settings_reply(&raw).is_ok()
+                    && selected_model
+                        .as_ref()
+                        .is_none_or(|model| raw["applied"]["model"] == *model) =>
+            {
+                raw
+            }
             _ => {
                 session.close("control_apply_verification_failed");
                 return Err(Error::Other(
@@ -1291,10 +1291,7 @@ impl Manager {
         let mut result = runtime_controls::rewind_reply(&raw)?;
         if result["canRewind"] == true {
             let preview_id = Uuid::new_v4().to_string();
-            let mut activity = session
-                .activity
-                .lock()
-                .map_err(|_| Error::Other("runtime activity lock poisoned".into()))?;
+            let mut activity = session.activity()?;
             let epoch = activity.epoch;
             activity.preview = Some(Preview {
                 id: preview_id.clone(),
@@ -1329,10 +1326,7 @@ impl Manager {
             .map_err(|_| Error::Other("已有文件或配置操作正在执行".into()))?;
         Self::ensure_idle(&session)?;
         let preview = {
-            let mut activity = session
-                .activity
-                .lock()
-                .map_err(|_| Error::Other("runtime activity lock poisoned".into()))?;
+            let mut activity = session.activity()?;
             if !activity.preview_matches(&preview_id, &message_id) {
                 return Err(Error::Other(
                     "回退预览已过期或运行回合已变化，请重新预览".into(),
@@ -1655,34 +1649,27 @@ impl Manager {
     }
 }
 
-/// How a stream-json user message is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserDelivery {
-    /// App-generated input; no human origin is added.
-    #[default]
-    Synthetic,
-    /// Typed input that starts the next turn.
     Followup,
-    /// Typed guide read once running tool calls finish.
-    GuideNext,
-    /// Typed guide with priority=now.
-    GuideNow,
+    Guide,
 }
 
-fn user_message_payload(id: &str, content: Value, delivery: UserDelivery, version: &str) -> Value {
+fn user_message_payload(
+    id: &str,
+    content: Value,
+    delivery: UserDelivery,
+    caps: &capabilities::CliCapabilities,
+) -> Value {
     let mut payload = json!({
         "type": "user", "uuid": id,
         "message": { "role": "user", "content": content }
     });
-    // Without origin, newer CLIs treat input as unattributed and skip
-    // human-only checks such as the ultracode keyword.
-    if delivery != UserDelivery::Synthetic
-        && capabilities::human_origin(version) != Support::Unsupported
-    {
+    if capabilities::human_origin(&caps.resolved_version) != Support::Unsupported {
         payload["origin"] = json!({ "kind": "human" });
     }
-    if delivery == UserDelivery::GuideNow {
+    if delivery == UserDelivery::Guide && caps.immediate_guide == Support::Supported {
         payload["priority"] = json!("now");
     }
     payload
@@ -1926,18 +1913,29 @@ fn configure_session_settings_for_capabilities(
     if let Some(env) = object.get_mut("env").and_then(Value::as_object_mut) {
         env.remove("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING");
     }
+    // Saved composer preferences follow the executable selected for this launch.
+    // Only explicit live mutations require every requested setting to be supported.
+    let controls = caps.runtime_settings_control == Support::Supported;
+    let ultra = controls && caps.independent_ultracode == Support::Supported;
     let mut patch = Map::new();
-    if let Some(ultracode) = opts.ultracode {
+    if let Some(ultracode) = opts.ultracode.filter(|_| ultra) {
         patch.insert("ultracode".into(), json!(ultracode));
     }
-    if let Some(fast) = opts.fast_mode {
+    if let Some(fast) = opts
+        .fast_mode
+        .filter(|_| controls && caps.headless_fast_mode == Support::Supported)
+    {
         patch.insert("fastMode".into(), json!(fast));
     }
-    if let Some(workflows) = opts.enable_workflows {
+    if let Some(workflows) = opts.enable_workflows.filter(|_| ultra) {
         patch.insert("enableWorkflows".into(), json!(workflows));
     }
-    if let Some(models) = &opts.model_settings {
-        patch.insert("modelSettings".into(), models.clone());
+    if let Some(models) = opts
+        .model_settings
+        .take()
+        .filter(|_| caps.auto_compact_window == Support::Supported)
+    {
+        patch.insert("modelSettings".into(), models);
     }
     runtime_controls::validate_settings_for_capabilities(&Value::Object(patch.clone()), caps)?;
     for (key, value) in patch {
@@ -2024,7 +2022,6 @@ fn cleanup_runtime_settings_file(session_id: &str, path: &Path) {
     }
 }
 
-/// 复用 `--help` 缓存读取 Claude CLI 帮助文本（按二进制指纹缓存）。
 async fn resolve_claude() -> Result<(PathBuf, String)> {
     // An explicitly pinned installation must never silently fall back to another binary.
     if configured_claude_path()?.is_some() {
@@ -2172,11 +2169,14 @@ mod tests {
             { "type": "text", "text": "change course" },
             { "type": "image", "source": { "type": "base64", "data": "aW1hZ2U=" } }
         ]);
+        let caps = |version: &str| {
+            super::capabilities::detect(std::path::Path::new("claude"), version.into(), "")
+        };
         let guide = payload(
             "attempt",
             content.clone(),
-            UserDelivery::GuideNow,
-            "2.1.296",
+            UserDelivery::Guide,
+            &caps("2.1.353"),
         );
         assert_eq!(guide["priority"], "now");
         assert_eq!(guide["origin"]["kind"], "human");
@@ -2184,21 +2184,20 @@ mod tests {
         assert_eq!(guide["message"]["content"], content);
         assert!(guide.get("isSynthetic").is_none());
         assert!(guide.get("agent_id").is_none());
-        for delivery in [UserDelivery::Followup, UserDelivery::GuideNext] {
-            let human = payload("next", content.clone(), delivery, "2.1.270");
+        for (delivery, version) in [
+            (UserDelivery::Followup, "2.1.353"),
+            (UserDelivery::Guide, "2.1.270"),
+        ] {
+            let human = payload("next", content.clone(), delivery, &caps(version));
             assert!(human.get("priority").is_none(), "{delivery:?}");
             assert_eq!(human["origin"]["kind"], "human", "{delivery:?}");
             assert_eq!(human["message"]["content"], content);
         }
-        let synthetic = payload("auto", content.clone(), UserDelivery::Synthetic, "2.1.296");
-        assert!(synthetic.get("origin").is_none());
-        assert!(synthetic.get("priority").is_none());
-        // Before 2.1.210 an absent origin already meant human input.
-        let old = payload("old", content, UserDelivery::Followup, "2.1.123");
+        let old = payload("old", content, UserDelivery::Followup, &caps("2.1.123"));
         assert!(old.get("origin").is_none());
         assert_eq!(
-            serde_json::from_value::<UserDelivery>(json!("guide_now")).unwrap(),
-            UserDelivery::GuideNow
+            serde_json::from_value::<UserDelivery>(json!("guide")).unwrap(),
+            UserDelivery::Guide
         );
     }
     use super::{
@@ -2274,6 +2273,27 @@ mod tests {
         assert_eq!(settings["ultracode"], true);
         assert_eq!(settings["fastMode"], true);
         assert_eq!(options.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn launch_filters_saved_preferences_against_this_process_without_changing_manual_settings() {
+        let mut caps =
+            super::capabilities::detect(std::path::Path::new("claude"), "2.1.353".into(), "");
+        caps.runtime_settings_control = super::Support::Unknown;
+        caps.headless_fast_mode = super::Support::Unknown;
+        caps.auto_compact_window = super::Support::Unsupported;
+        let mut options = SpawnOptions {
+            ultracode: Some(true),
+            fast_mode: Some(true),
+            enable_workflows: Some(true),
+            model_settings: Some(json!({"claude-opus-5-5":{"autoCompactWindow":"auto"}})),
+            settings_json: Some(json!({"hooks":{},"env":{"CUSTOM":"kept"}}).to_string()),
+            ..SpawnOptions::default()
+        };
+        super::configure_session_settings_for_capabilities(&mut options, &caps).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(options.settings_json.as_deref().unwrap()).unwrap();
+        assert_eq!(settings, json!({"hooks":{},"env":{"CUSTOM":"kept"}}));
     }
 
     #[test]

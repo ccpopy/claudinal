@@ -8,6 +8,7 @@ import {
   useCallback,
   useMemo,
   useLayoutEffect,
+  type ReactNode,
   type KeyboardEvent,
   type ChangeEvent,
   type ClipboardEvent,
@@ -59,6 +60,8 @@ import { Kbd } from "@/components/ui/kbd"
 import { visiblePromptSuggestion } from "@/lib/promptSuggestionInput"
 import { FULL_ACCESS_DESCRIPTION, FULL_ACCESS_TEXT, PERMISSION_OPTIONS } from "@/lib/sessionPermissionMode"
 import { composerCommandPrefix } from "@/lib/composerCommand"
+import type { StreamSample } from "@/lib/streamMetrics"
+import { StreamSpeed } from "@/components/composer/StreamSpeed"
 import { guideDescription } from "@/lib/composerCapabilities"
 import { CommandChip } from "./CommandChip"
 import { AttachmentChip } from "./composer/AttachmentChip"
@@ -97,7 +100,6 @@ import {
   type TriggerInfo
 } from "@/lib/suggestionTrigger"
 import { shortResets, activePlanRow, extraScopedWeeklyLimits, planLabels } from "@/lib/oauthUsage"
-import { compactTokens, type LiveContextUsage } from "@/lib/contextUsage"
 import type { DocumentPayload, ImagePayload } from "@/types/ui"
 import {
   SuggestionPanel,
@@ -141,12 +143,13 @@ interface Props {
   permissionMode?: AppSettings["defaultPermissionMode"]
   onPermissionModeChange?: (mode: AppSettings["defaultPermissionMode"]) => void
   gitStatus?: GitWorktreeStatus | null
-  onGitStatusRefresh?: () => void | Promise<void>
+  onGitStatusRefresh?: (status: GitWorktreeStatus) => void
   onOpenPlugins?: () => void
   collaborationMode?: boolean
   onCollaborationModeChange?: (enabled: boolean) => void
   oauthUsage?: OauthUsage | null
-  context?: LiveContextUsage | null
+  contextPanel?: ReactNode
+  streamSamples?: readonly StreamSample[]
   /** CLI follow-up suggestion: shown as the empty editor's placeholder, Tab accepts it. */
   promptSuggestion?: string | null
   onAcceptPromptSuggestion?: (text: string) => boolean | void
@@ -156,7 +159,6 @@ interface Props {
   enableWorkflows?: boolean
   fastMode?: boolean
   autoCompactWindow?: AutoCompactWindow
-  modelEfforts?: Record<string, string>
   canonicalModels?: Readonly<Record<string, string>>
   modelCapabilities?: Readonly<Record<string, ComposerModelCapabilities>>
   actualConfig?: ComposerRuntimeConfig | null
@@ -217,7 +219,8 @@ function ComposerEditor({
   collaborationMode = false,
   onCollaborationModeChange,
   oauthUsage,
-  context,
+  contextPanel,
+  streamSamples,
   promptSuggestion,
   onAcceptPromptSuggestion,
   model = "",
@@ -226,7 +229,6 @@ function ComposerEditor({
   enableWorkflows,
   fastMode = false,
   autoCompactWindow,
-  modelEfforts,
   canonicalModels,
   modelCapabilities,
   actualConfig,
@@ -340,34 +342,21 @@ function ComposerEditor({
           resetActive ? 0 : Math.min(cur, Math.max(0, length - 1))
         )
       if (info.kind === "/") {
-        const all = (slashCommands ?? []).filter((c) => c)
         const pinned = new Set(loadSettings().pinnedSlash)
-        const filtered = info.query
-          ? all.filter((c) =>
-              c.toLowerCase().includes(info.query.toLowerCase())
-            )
-          : all
-        const pinnedList: SuggestionItem[] = []
-        const restList: SuggestionItem[] = []
-        for (const c of filtered) {
-          if (pinned.has(c)) {
-            pinnedList.push({
-              key: `pin:${c}`,
-              primary: `/${c}`,
-              secondary: commandDescriptions?.[c] ?? (["clear", "reset", "permissions"].includes(c) ? "应用内操作" : commandAvailability === "runtime" ? "当前 CLI 会话" : commandAvailability === "stale" ? "缓存预览 · 读取失败" : "本地预览 · 等待 CLI 确认"),
-              pinned: true,
-              group: "置顶"
-            })
-          } else {
-            restList.push({
-              key: c,
-              primary: `/${c}`,
-              secondary: commandDescriptions?.[c] ?? (["clear", "reset", "permissions"].includes(c) ? "应用内操作" : commandAvailability === "runtime" ? "当前 CLI 会话" : commandAvailability === "stale" ? "缓存预览 · 读取失败" : "本地预览 · 等待 CLI 确认"),
-              group: pinnedList.length > 0 ? "全部命令" : undefined
-            })
-          }
-        }
-        const merged = [...pinnedList, ...restList].slice(0, 60)
+        const query = info.query.toLowerCase()
+        const filtered = (slashCommands ?? []).filter((command) => command.toLowerCase().includes(query))
+        const hasPins = filtered.some((command) => pinned.has(command))
+        const group = commandAvailability === "stale" ? "上次读取的命令" : commandAvailability === "preview" ? "本地命令" : hasPins ? "全部命令" : undefined
+        const merged: SuggestionItem[] = filtered
+          .sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)))
+          .slice(0, 60)
+          .map((command) => ({
+            key: command,
+            primary: `/${command}`,
+            secondary: commandDescriptions?.[command],
+            pinned: pinned.has(command),
+            group: pinned.has(command) ? "置顶" : group
+          }))
         setItems(merged)
         applyActiveIdx(merged.length)
         return
@@ -579,7 +568,7 @@ function ComposerEditor({
       send("followup")
       return
     }
-    // Submit to the running CLI without interrupting; consumption is at its next safe point.
+    // Enter queues. Only an explicit guide can interrupt a running reply.
     if (
       e.key === "Enter" &&
       (e.ctrlKey || e.metaKey) &&
@@ -908,7 +897,7 @@ function ComposerEditor({
                   : commandToken
                   ? "补充说明，或直接发送"
                   : streaming
-                    ? "补充要求，完成后发送"
+                    ? "补充要求…"
                     : "输入消息，或用 / 选择命令"
               }
               disabled={disabled}
@@ -926,7 +915,7 @@ function ComposerEditor({
             )}
           </div>
 
-          <div className="mt-3 flex items-center justify-between gap-3">
+          <div className="@container mt-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <div className="flex min-w-0 items-center gap-1">
             <DropdownMenu open={plusOpen} onOpenChange={setPlusOpen}>
               <DropdownMenuTrigger asChild>
@@ -1051,13 +1040,14 @@ function ComposerEditor({
             />
             <GitBranchPicker
               cwd={cwd}
+              key={cwd}
               status={gitStatus ?? null}
               disabled={disabled}
               onChanged={onGitStatusRefresh}
             />
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="ml-auto flex min-w-0 max-w-full items-center gap-1">
               {onModelEffortChange && (
                 <ModelEffortPicker
                   model={model}
@@ -1066,7 +1056,6 @@ function ComposerEditor({
                   enableWorkflows={enableWorkflows}
                   fastMode={fastMode}
                   autoCompactWindow={autoCompactWindow}
-                  modelEfforts={modelEfforts}
                   canonicalModels={canonicalModels}
                   modelCapabilities={modelCapabilities}
                   actualConfig={actualConfig}
@@ -1083,21 +1072,23 @@ function ComposerEditor({
                   sessionPrefs={sessionPrefs}
                 />
               )}
-              <PlanUsageIndicator usage={oauthUsage ?? null} context={context ?? null} />
+              {contextPanel}
+              {streamSamples && <StreamSpeed samples={streamSamples} />}
+              <PlanUsageIndicator usage={oauthUsage ?? null} />
               {streaming && canSend && <Button
                 key="guide-action"
                 onClick={() => send("guide")} disabled={sendBlocked || interrupting || !midTurnSupported}
-                variant="outline" size="sm" aria-label="引导"
-                title={midTurnSupported ? `${guideDescription(immediateGuide)} (Ctrl/⌘+Enter)` :"当前 CLI 不支持即时引导，可更新 CLI 或排队发送"}
+                variant="outline" size="sm" aria-keyshortcuts="Control+Enter Meta+Enter"
+                title={midTurnSupported ? `${guideDescription(immediateGuide)} (Ctrl/⌘+Enter)` : "当前 CLI 不支持引导，可排队发送"}
                 className="h-8 gap-1 rounded-lg"
-              ><CornerDownRight className="size-3.5" />引导</Button>}
+              ><CornerDownRight className="size-3.5" />{immediateGuide ? "立即引导" : "补充要求"}</Button>}
               {(!streaming || canSend) && <Button
                 key="primary-action"
                 onClick={() => send(streaming ? "followup" : undefined)} disabled={sendBlocked}
                 size={streaming ? "sm" : "icon"} aria-label={streaming ? "排队发送" : "发送"}
-                title={streaming ? "排队发送，等待本轮结束 (Enter)" : "发送 (Enter)"}
+                aria-keyshortcuts="Enter" title={streaming ? "本轮结束后发送 (Enter)" : "发送 (Enter)"}
                 className="h-8 rounded-lg shadow-sm"
-              ><ArrowUp className="size-4" />{streaming && "排队发送"}</Button>}
+              ><ArrowUp className="size-4" />{streaming && "排队"}</Button>}
               {streaming && <Button
                 key={canSend ? "independent-stop" : "primary-action"}
                 onClick={(event) => { if (event.detail <= 1) void onStop() }} variant="outline" size="icon"
@@ -1192,21 +1183,15 @@ function GitBranchPicker({
   cwd?: string | null
   status: GitWorktreeStatus | null
   disabled?: boolean
-  onChanged?: () => void | Promise<void>
+  onChanged?: (status: GitWorktreeStatus) => void
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
   const [newBranch, setNewBranch] = useState("")
   const [branches, setBranches] = useState<GitBranchList | null>(null)
-  const [localStatus, setLocalStatus] = useState<GitWorktreeStatus | null>(status)
   const [loading, setLoading] = useState(false)
   const [switching, setSwitching] = useState(false)
-  const effectiveStatus = localStatus ?? status
-  const current = branches?.current ?? effectiveStatus?.branch ?? null
-
-  useEffect(() => {
-    setLocalStatus(status)
-  }, [status])
+  const current = status?.branch ?? branches?.current
 
   useEffect(() => {
     if (!open || !cwd || !status?.isRepo) return
@@ -1216,8 +1201,7 @@ function GitBranchPicker({
       .then(([list, nextStatus]) => {
         if (cancelled) return
         setBranches(list)
-        setLocalStatus(nextStatus)
-        void onChanged?.()
+        onChanged?.(nextStatus)
       })
       .catch((e) => {
         if (!cancelled) {
@@ -1233,7 +1217,7 @@ function GitBranchPicker({
     }
   }, [open, cwd, status?.isRepo, onChanged])
 
-  if (!effectiveStatus?.isRepo || !current || !cwd) return null
+  if (!status?.isRepo || !current || !cwd) return null
 
   const filtered = (branches?.branches ?? [])
     .filter((branch) =>
@@ -1255,12 +1239,11 @@ function GitBranchPicker({
         gitWorktreeStatus(cwd)
       ])
       setBranches(list)
-      setLocalStatus(nextStatus)
+      onChanged?.(nextStatus)
       toast.success(create ? `已创建并切换到 ${target}` : `已切换到 ${target}`)
       setOpen(false)
       setNewBranch("")
       setQuery("")
-      await onChanged?.()
     } catch (e) {
       toast.error(`切换分支失败: ${String(e)}`)
     } finally {
@@ -1269,8 +1252,8 @@ function GitBranchPicker({
   }
 
   const dirtySummary =
-    effectiveStatus.changedFiles > 0
-      ? `未提交：${effectiveStatus.changedFiles} 个文件`
+    status.changedFiles > 0
+      ? `未提交：${status.changedFiles} 个文件`
       : "工作区干净"
 
   return (
@@ -1333,7 +1316,7 @@ function GitBranchPicker({
                   <span className="block truncate font-mono text-sm">
                     {branch.name}
                   </span>
-                  {branch.name === current && effectiveStatus.changedFiles > 0 && (
+                  {branch.name === current && status.changedFiles > 0 && (
                     <span className="block text-[12px] text-muted-foreground">
                       {dirtySummary}
                     </span>
@@ -1377,17 +1360,15 @@ function GitBranchPicker({
   )
 }
 
-function PlanUsageIndicator({ usage, context }: { usage: OauthUsage | null; context: LiveContextUsage | null }) {
+function PlanUsageIndicator({ usage }: { usage: OauthUsage | null }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!usage) return
     const timer = setInterval(() => setNow(Date.now()), 30_000)
     return () => clearInterval(timer)
   }, [usage])
-  // Plan rows exist only for a signed-in Claude subscription; context works for every provider.
   const plan = activePlanRow(usage)
-  const percent = plan?.percent ?? context?.percent ?? null
-  if (percent === null && !context) return null
+  if (!plan) return null
 
   const fmtReset = (resetsAt: string | null | undefined) => {
     const t = shortResets(resetsAt, now)
@@ -1404,12 +1385,8 @@ function PlanUsageIndicator({ usage, context }: { usage: OauthUsage | null; cont
     { label: "每周 Sonnet", window: usage?.seven_day_sonnet },
     { label: "每周 Opus", window: usage?.seven_day_opus }
   ]
-  const contextDetail = context
-    ? [context.contextWindow ? `${compactTokens(context.usedTokens)} / ${compactTokens(context.contextWindow)}` : `${compactTokens(context.usedTokens)} tokens`,
-      context.compactThreshold ? `${compactTokens(context.compactThreshold)} 时压缩` : ""].filter(Boolean).join("，")
-    : ""
   const ringStyle = {
-    background: `conic-gradient(var(--primary) ${percent ?? 0}%, var(--border) 0)`
+    background: `conic-gradient(var(--primary) ${plan.percent}%, var(--border) 0)`
   }
 
   return (
@@ -1418,7 +1395,7 @@ function PlanUsageIndicator({ usage, context }: { usage: OauthUsage | null; cont
         <button
           type="button"
           className="inline-flex size-7 items-center justify-center rounded-full transition-opacity hover:opacity-80"
-          aria-label={plan ? ["计划用量", plan.label, `${plan.percent}%`].filter(Boolean).join(" ") : percent !== null ? `上下文 ${percent}%` : `上下文 ${compactTokens(context!.usedTokens)} tokens`}
+          aria-label={["计划用量", plan.label, `${plan.percent}%`].filter(Boolean).join(" ")}
         >
           <span
             className="grid size-4 place-items-center rounded-full"
@@ -1436,7 +1413,6 @@ function PlanUsageIndicator({ usage, context }: { usage: OauthUsage | null; cont
         className="w-72 max-w-[calc(100vw-24px)] rounded-xl px-4 py-3"
       >
         <div className="space-y-2.5 text-left">
-          {context && <UsageRow label="上下文" percent={context.percent} suffix={contextDetail} />}
           {usage?.five_hour && (
             <UsageRow
               label={planLabels.session}
