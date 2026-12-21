@@ -3,6 +3,8 @@ import { abandonedBlockIndex, eventInputIds } from "./submission"
 import { isForwardedSubagentEvent } from "./subagents"
 
 export interface StreamSample {
+  /** Monotonic per process; lets the trend chart animate a sample as it shifts. */
+  seq: number
   model?: string
   ttftMs?: number
   outputTokens?: number
@@ -41,6 +43,9 @@ interface InFlight {
   ttftMs?: number
   usage: Usage
 }
+
+// Shared by every process, so samples from different sessions never share a seq.
+let nextSeq = 0
 
 /** One live CLI process. Keep only timings and counts, never prompts or chunks. */
 export class StreamMetrics {
@@ -137,7 +142,7 @@ export class StreamMetrics {
       const total = typeof input === "number" && input >= 0 && typeof read === "number" && read >= 0
         && typeof created === "number" && created >= 0 ? input + created + read : 0
       const cachePercent = total > 0 && typeof read === "number" ? read / total * 100 : undefined
-      const sample = { model: current.model, outputTokens, ttftMs: this.turn?.ttftMs, rate, spanMs, cachePercent }
+      const sample = { seq: nextSeq++, model: current.model, outputTokens, ttftMs: this.turn?.ttftMs, rate, spanMs, cachePercent }
       if (this.turn) this.turn.sample = sample
       this.samples = [...this.samples.slice(-13), sample]
     }
