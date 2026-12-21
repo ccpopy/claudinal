@@ -23,7 +23,7 @@ interface StreamFrame {
   type: string
   index?: number
   message?: { id?: string; role: string; model?: string; usage?: Usage }
-  content_block?: { text?: string; thinking?: string }
+  content_block?: { type?: string; text?: string; thinking?: string }
   delta?: { text?: string; thinking?: string; partial_json?: string }
   usage?: Usage
 }
@@ -34,6 +34,8 @@ interface InFlight {
   messageId?: string
   sentAt?: number
   firstBlock?: number
+  /** Start of a reasoning block. Its content arrives in one burst when it ends. */
+  reasoningStart?: number
   first?: number
   last?: number
   ttftMs?: number
@@ -100,8 +102,14 @@ export class StreamMetrics {
       Object.assign(current.usage, frame.usage)
     } else if (frame.type === "content_block_start" || frame.type === "content_block_delta") {
       const part = frame.type === "content_block_start" ? frame.content_block : frame.delta
-      if (!part?.text && !part?.thinking && !frame.delta?.partial_json) return
       const at = typeof event.claudinalStreamMs === "number" ? event.claudinalStreamMs : now
+      // Reasoning is generated between its block start and its single closing
+      // burst; timing from visible content would count its tokens in no time.
+      const blockType = frame.type === "content_block_start" ? frame.content_block?.type : undefined
+      if ((blockType === "thinking" || blockType === "redacted_thinking") && current.first === undefined) {
+        current.reasoningStart ??= at
+      }
+      if (!part?.text && !part?.thinking && !frame.delta?.partial_json) return
       if (current.first === undefined) {
         current.first = at
         current.firstBlock = frame.index
@@ -120,7 +128,7 @@ export class StreamMetrics {
       if (cut !== undefined) return
       const { input_tokens: input, cache_read_input_tokens: read, cache_creation_input_tokens: created = 0,
         output_tokens: output } = current.usage
-      const spanMs = current.last - current.first
+      const spanMs = current.last - Math.min(current.reasoningStart ?? current.first, current.first)
       const outputTokens = typeof output === "number" && Number.isSafeInteger(output) && output > 0 ? output : undefined
       // A single burst cannot give a meaningful rate. Usage is cumulative
       // within one model response, including thoughts and tool arguments.
